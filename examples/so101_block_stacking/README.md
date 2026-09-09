@@ -9,13 +9,13 @@ train an imitation policy without touching hardware.
 
 **Measured expert success rate** (`demo.py`, random block layouts, no cherry-picking):
 
-| blocks | cube edge | episodes | success | mean episode |
-| ------ | --------- | -------- | ------- | ------------ |
-| 2      | 20 mm     | 20       | 100%    | 5.5 s        |
-| 3      | 20 mm     | 60       | 100%    | 11.9 s       |
-| 4      | 20 mm     | 30       | 100%    | 18.8 s       |
-| 3      | 25 mm     | 20       | 100%    | 12.4 s       |
-| 3      | 30 mm     | 20       | 95%     | 12.4 s       |
+| blocks | cube edge | episodes | success  | mean episode |
+| ------ | --------- | -------- | -------- | ------------ |
+| 2      | 20 mm     | 25       | 25/25    | 5.4 s        |
+| 3      | 20 mm     | 100      | 100/100  | 11.9 s       |
+| 4      | 20 mm     | 40       | 40/40    | 18.5 s       |
+| 3      | 25 mm     | 25       | 25/25    | 12.4 s       |
+| 3      | 30 mm     | 25       | 24/25    | 12.4 s       |
 
 An episode runs in about 0.2 s of wall time, so a 50-episode dataset takes well under a
 minute.
@@ -138,7 +138,7 @@ quietly goes somewhere slightly wrong, and a carried block gets dragged off cour
 failure mode looks exactly like bad physics and is not.
 
 30 mm cubes work but a 3-high tower puts the last placement at the edge of the envelope,
-which is why success drops to 95%. For taller towers, use smaller cubes.
+which is why one episode in 25 fails. For taller towers, use smaller cubes.
 
 ## Files
 
