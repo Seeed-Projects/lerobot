@@ -22,7 +22,7 @@
 Then train on it exactly like a teleoperated dataset:
 
     lerobot-train --policy.type=act --dataset.repo_id=${HF_USER}/so101_stack_sim \
-        --policy.repo_id=${HF_USER}/act_so101_stack --steps=100000
+        --policy.repo_id=${HF_USER}/act_so101_stack --policy.push_to_hub=false --steps=100000
 
 Feature names match the real SO-101 (`observation.state`, `observation.images.<cam>`,
 `action`, joint names in bus order), so a policy trained on this data has the same
@@ -197,7 +197,9 @@ def main(argv=None) -> int:
     logger.info(
         "\nTrain on it with:\n"
         "  lerobot-train --policy.type=act --dataset.repo_id=%s \\\n"
-        "      --policy.repo_id=<user>/act_so101_stack --steps=100000 --batch_size=8",
+        "      --policy.repo_id=<user>/act_so101_stack --policy.push_to_hub=false \\\n"
+        "      --steps=100000 --batch_size=8\n"
+        "(policy.push_to_hub defaults to true; drop that flag to upload the checkpoint)",
         args.repo_id,
     )
     return 0

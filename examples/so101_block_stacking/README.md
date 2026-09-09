@@ -83,11 +83,14 @@ MUJOCO_GL=egl python -m examples.so101_block_stacking.record_dataset --repo-id $
 ```
 
 ```bash
-lerobot-train --policy.type=act --dataset.repo_id=${HF_USER}/so101_stack_sim --policy.repo_id=${HF_USER}/act_so101_stack --steps=100000 --batch_size=8
+lerobot-train --policy.type=act --dataset.repo_id=${HF_USER}/so101_stack_sim --policy.repo_id=${HF_USER}/act_so101_stack --policy.push_to_hub=false --steps=100000 --batch_size=8
 ```
 
 Only successful episodes are kept (`--keep-failures` overrides). Feature names and
 shapes match a hardware recording, so the same training command works on either.
+
+`--policy.push_to_hub` defaults to **true**, so it is set to false above; drop that flag
+once you actually want the trained checkpoint uploaded.
 
 ## What the gripper can actually do
 
