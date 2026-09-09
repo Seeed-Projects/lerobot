@@ -279,8 +279,12 @@ class StackingExpert:
         q_now = np.asarray(state.q, float)
         if self._q_cmd is None:
             self._q_cmd = q_now.copy()
+            # Seed the interpolator from the arm's *actual* pose, yaw included. Starting
+            # the yaw at zero instead makes the first command ask for a wrist rotation
+            # the arm is not at, so the very first move carries an avoidable jerk.
             self._cart = np.asarray(state.site_pos, float).copy()
-            self._yaw = 0.0
+            _, rot = self.ik.forward(q_now[:5])
+            self._yaw = float(np.arctan2(rot[1, 0], rot[0, 0]))
         if self._finished:
             return self._q_cmd.copy()
 
