@@ -30,7 +30,7 @@ policy trained here meaningful on hardware, modulo calibration.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 import gymnasium as gym
@@ -65,7 +65,6 @@ class TaskConfig:
     reward_mode: str = "shaped"
     terminate_on_success: bool = True
     settle_steps: int = 60  # physics steps after reset, to let blocks come to rest
-    extras: dict = field(default_factory=dict)
 
 
 class SO101StackEnv(gym.Env):
@@ -157,10 +156,6 @@ class SO101StackEnv(gym.Env):
             block_pos=pos,
             block_yaw=yaw,
         )
-
-    def stack_order(self) -> list[int]:
-        """Base first, then the rest by increasing distance from the base."""
-        return list(self._order)
 
     # -- gym API -----------------------------------------------------------
     def reset(self, *, seed: int | None = None, options: dict | None = None):

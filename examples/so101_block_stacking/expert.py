@@ -35,7 +35,7 @@ demonstrator: the *policy* trained on its output sees only images and joint angl
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -100,7 +100,6 @@ class ExpertConfig:
     grip_steps: int = 14  # hold while the jaws close and load up
     place_settle: int = 20  # let the block come to rest before opening the jaws
     stall_timeout: int = 260  # control steps before a waypoint is abandoned
-    extras: dict = field(default_factory=dict)
 
 
 class StackingExpert:

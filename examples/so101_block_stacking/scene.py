@@ -18,7 +18,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import hashlib
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -78,8 +79,6 @@ class SceneConfig:
     image_height: int = 240
     cameras: tuple[str, ...] = ("front", "wrist")
     timestep: float = 1.0 / 600.0  # 20 substeps at 30 Hz control
-    seed: int | None = None
-    extras: dict = field(default_factory=dict)
 
     def __post_init__(self):
         if self.n_blocks > len(BLOCK_COLORS):
@@ -158,8 +157,20 @@ def build_scene_xml(cfg: SceneConfig) -> str:
 
 
 def write_scene(cfg: SceneConfig, path: Path | None = None) -> Path:
-    """Write the scene next to the cached arm XML so the <include> and meshdir resolve."""
+    """Write the scene next to the cached arm XML so the <include> and meshdir resolve.
+
+    The filename carries a hash of the generated MJCF. Two `SceneConfig`s that differ
+    (a 20 mm and a 25 mm scene, say) must not share a path: they would overwrite each
+    other, and whichever env loaded second would silently get the other's geometry.
+    Identical configs deliberately do share a file, so vectorised envs reuse one.
+    """
     arm_xml = ensure_so101_mjcf()
-    dst = Path(path) if path else arm_xml.parent / "scene_block_stacking.xml"
-    dst.write_text(build_scene_xml(cfg))
+    xml = build_scene_xml(cfg)
+    if path is not None:
+        dst = Path(path)
+    else:
+        digest = hashlib.sha1(xml.encode(), usedforsecurity=False).hexdigest()[:12]
+        dst = arm_xml.parent / f"scene_block_stacking_{digest}.xml"
+    if not dst.exists() or dst.read_text() != xml:
+        dst.write_text(xml)
     return dst
