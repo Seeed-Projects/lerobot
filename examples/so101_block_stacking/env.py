@@ -1,0 +1,394 @@
+#!/usr/bin/env python
+
+# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Gymnasium environment: an SO-101 arm stacking cubes, in MuJoCo.
+
+Observations follow LeRobot's gym convention (`pixels` + `agent_pos`, see
+`lerobot/envs/utils.py`), so this drops into `lerobot-train` / `lerobot-eval` through
+EnvHub without adapters.
+
+Actions are **absolute joint position targets in radians**, in the SO-101's own joint
+order -- `shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll, gripper` --
+which is exactly the order and semantics of the real `so101_follower` bus. That keeps a
+policy trained here meaningful on hardware, modulo calibration.
+
+`make_env` at the bottom is the EnvHub entry point.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+from typing import Any
+
+import gymnasium as gym
+import mujoco
+import numpy as np
+from gymnasium import spaces
+
+from .assets import PAD_TIP_BELOW_SITE
+from .expert import ExpertConfig, StackingExpert, WorldState
+from .kinematics import ALL_JOINTS, SO101Kinematics
+from .scene import BLOCK_COLORS, SceneConfig, write_scene
+
+# 20 physics substeps at 1/600 s = 30 Hz control, matching typical LeRobot datasets.
+CONTROL_FPS = 30
+N_SUBSTEPS = 20
+
+# A block counts as stacked when it is this close to its slot above the base block.
+STACK_XY_TOL = 0.009
+STACK_Z_TOL = 0.006
+
+
+@dataclass
+class TaskConfig:
+    """Task/episode settings, separate from the scene geometry in `SceneConfig`."""
+
+    max_steps: int = 900  # control steps; the expert needs ~400 for 3 blocks
+    render_camera: str = "front"
+    render_width: int = 640
+    render_height: int = 480
+    # Reward shaping. `sparse` gives only the stack count, which is honest but hard to
+    # learn from; the default adds a distance term toward the current subgoal.
+    reward_mode: str = "shaped"
+    terminate_on_success: bool = True
+    settle_steps: int = 60  # physics steps after reset, to let blocks come to rest
+    extras: dict = field(default_factory=dict)
+
+
+class SO101StackEnv(gym.Env):
+    """Stack `n_blocks` cubes with an SO-101 arm."""
+
+    metadata = {"render_modes": ["rgb_array"], "render_fps": CONTROL_FPS}
+
+    def __init__(
+        self,
+        scene: SceneConfig | None = None,
+        task: TaskConfig | None = None,
+        obs_type: str = "pixels_agent_pos",
+        render_mode: str = "rgb_array",
+    ):
+        super().__init__()
+        self.scene_cfg = scene or SceneConfig()
+        self.task_cfg = task or TaskConfig()
+        self.obs_type = obs_type
+        self.render_mode = render_mode
+
+        self.model = mujoco.MjModel.from_xml_path(str(write_scene(self.scene_cfg)))
+        self.data = mujoco.MjData(self.model)
+        self.kinematics = SO101Kinematics(self.model)
+
+        m = self.model
+        self._jnt_qpos = np.array(
+            [m.jnt_qposadr[mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, n)] for n in ALL_JOINTS]
+        )
+        self._site = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_SITE, "grasp_center")
+        self._pad_geoms = {"fixed_pad", "moving_pad"}
+
+        self.block_names = [f"block_{c[0]}" for c in BLOCK_COLORS[: self.scene_cfg.n_blocks]]
+        self._block_bodies = [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, n) for n in self.block_names]
+        self._block_qpos = [
+            m.jnt_qposadr[mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, f"{n}_free")]
+            for n in self.block_names
+        ]
+
+        self._ctrl_low = m.actuator_ctrlrange[:, 0].astype(np.float32)
+        self._ctrl_high = m.actuator_ctrlrange[:, 1].astype(np.float32)
+        self.action_space = spaces.Box(self._ctrl_low, self._ctrl_high, dtype=np.float32)
+
+        self._renderers: dict[tuple[int, int], mujoco.Renderer] = {}
+        self._steps = 0
+        self._order: list[int] = []
+
+        h, w = self.scene_cfg.image_height, self.scene_cfg.image_width
+        pix = spaces.Dict(
+            {cam: spaces.Box(0, 255, shape=(h, w, 3), dtype=np.uint8) for cam in self.scene_cfg.cameras}
+        )
+        state = spaces.Box(self._ctrl_low, self._ctrl_high, dtype=np.float32)
+        env_state = spaces.Box(-np.inf, np.inf, shape=(7 * self.scene_cfg.n_blocks,), dtype=np.float32)
+        if obs_type == "pixels":
+            self.observation_space = spaces.Dict({"pixels": pix})
+        elif obs_type == "pixels_agent_pos":
+            self.observation_space = spaces.Dict({"pixels": pix, "agent_pos": state})
+        elif obs_type == "state":  # privileged, for debugging and RL baselines
+            self.observation_space = spaces.Dict({"agent_pos": state, "environment_state": env_state})
+        else:
+            raise ValueError(f"unsupported obs_type {obs_type!r}")
+
+    # -- helpers -----------------------------------------------------------
+    @property
+    def home_qpos(self) -> np.ndarray:
+        """Retracted, jaws-open pose. Reachable and clear of the table."""
+        return np.array([0.0, -0.6, 1.0, 0.6, 0.0, 0.5])
+
+    def _renderer(self, w: int, h: int) -> mujoco.Renderer:
+        key = (w, h)
+        if key not in self._renderers:
+            self._renderers[key] = mujoco.Renderer(self.model, h, w)
+        return self._renderers[key]
+
+    def joint_positions(self) -> np.ndarray:
+        return self.data.qpos[self._jnt_qpos].copy()
+
+    def block_poses(self) -> tuple[np.ndarray, np.ndarray]:
+        pos = np.array([self.data.xpos[b].copy() for b in self._block_bodies])
+        yaw = np.array(
+            [2 * np.arctan2(self.data.qpos[a + 6], self.data.qpos[a + 3]) for a in self._block_qpos]
+        )
+        return pos, yaw
+
+    def world_state(self) -> WorldState:
+        pos, yaw = self.block_poses()
+        return WorldState(
+            q=self.joint_positions(),
+            site_pos=self.data.site_xpos[self._site].copy(),
+            block_pos=pos,
+            block_yaw=yaw,
+        )
+
+    def stack_order(self) -> list[int]:
+        """Base first, then the rest by increasing distance from the base."""
+        return list(self._order)
+
+    # -- gym API -----------------------------------------------------------
+    def reset(self, *, seed: int | None = None, options: dict | None = None):
+        super().reset(seed=seed)
+        rng = self.np_random
+        cfg = self.scene_cfg
+        half = cfg.block_size / 2.0
+
+        mujoco.mj_resetData(self.model, self.data)
+
+        pts: list[np.ndarray] = []
+        for _ in range(cfg.n_blocks):
+            for _attempt in range(500):
+                r = rng.uniform(*cfg.spawn_radius)
+                a = np.radians(rng.uniform(*cfg.spawn_arc_deg))
+                p = np.array([r * np.cos(a), r * np.sin(a)])
+                if all(np.linalg.norm(p - q) >= cfg.min_separation for q in pts):
+                    pts.append(p)
+                    break
+            else:
+                raise RuntimeError("could not place blocks; loosen min_separation or widen the spawn area")
+
+        for k, adr in enumerate(self._block_qpos):
+            yaw = rng.uniform(-np.pi, np.pi)
+            self.data.qpos[adr : adr + 3] = [pts[k][0], pts[k][1], half]
+            self.data.qpos[adr + 3 : adr + 7] = [np.cos(yaw / 2), 0.0, 0.0, np.sin(yaw / 2)]
+
+        self.data.qpos[self._jnt_qpos] = self.home_qpos
+        self.data.ctrl[:] = self.home_qpos
+        mujoco.mj_forward(self.model, self.data)
+        for _ in range(self.task_cfg.settle_steps):
+            mujoco.mj_step(self.model, self.data)
+
+        pos, _ = self.block_poses()
+        self._order = list(np.argsort(np.linalg.norm(pos[:, :2], axis=1)))
+        self._steps = 0
+        return self._observation(), self._info()
+
+    def step(self, action):
+        action = np.clip(np.asarray(action, np.float64).reshape(-1), self._ctrl_low, self._ctrl_high)
+        self.data.ctrl[:] = action
+        for _ in range(N_SUBSTEPS):
+            mujoco.mj_step(self.model, self.data)
+        self._steps += 1
+
+        n_stacked, success = self._stack_progress()
+        reward = self._reward(n_stacked)
+        terminated = bool(success and self.task_cfg.terminate_on_success)
+        truncated = self._steps >= self.task_cfg.max_steps
+        return self._observation(), reward, terminated, truncated, self._info()
+
+    def render(self):
+        cam = self.task_cfg.render_camera
+        r = self._renderer(self.task_cfg.render_width, self.task_cfg.render_height)
+        r.update_scene(self.data, camera=cam)
+        return r.render()
+
+    def close(self):
+        for r in self._renderers.values():
+            r.close()
+        self._renderers.clear()
+
+    # -- observation / reward ---------------------------------------------
+    def _observation(self) -> dict[str, Any]:
+        obs: dict[str, Any] = {}
+        if "pixels" in self.observation_space.spaces:
+            r = self._renderer(self.scene_cfg.image_width, self.scene_cfg.image_height)
+            frames = {}
+            for cam in self.scene_cfg.cameras:
+                r.update_scene(self.data, camera=cam)
+                frames[cam] = r.render().copy()
+            obs["pixels"] = frames
+        if "agent_pos" in self.observation_space.spaces:
+            obs["agent_pos"] = self.joint_positions().astype(np.float32)
+        if "environment_state" in self.observation_space.spaces:
+            flat = []
+            for adr in self._block_qpos:
+                flat.extend(self.data.qpos[adr : adr + 7])
+            obs["environment_state"] = np.array(flat, dtype=np.float32)
+        return obs
+
+    def _held_blocks(self) -> set[int]:
+        """Indices of blocks currently in contact with a gripper pad."""
+        held: set[int] = set()
+        for ci in range(self.data.ncon):
+            c = self.data.contact[ci]
+            g1 = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_GEOM, c.geom1) or ""
+            g2 = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_GEOM, c.geom2) or ""
+            if not (g1 in self._pad_geoms or g2 in self._pad_geoms):
+                continue
+            other = g2 if g1 in self._pad_geoms else g1
+            for k, name in enumerate(self.block_names):
+                if other == f"{name}_geom":
+                    held.add(k)
+        return held
+
+    def _stack_progress(self) -> tuple[int, bool]:
+        """How many blocks sit in their slot above the base, counting from the bottom.
+
+        Measured against the base block's *current* pose, not its spawn pose: the base
+        gets nudged a millimetre or two while the arm works around it, and a stack is
+        still a stack if the whole tower shifted.
+
+        A block still touching a gripper pad does **not** count. Otherwise the episode
+        succeeds the moment the arm lowers the last block into place, while the jaws are
+        still holding it up -- and a tower supported by the gripper is not a tower. It
+        also has to be nearly at rest, so a block mid-topple is not counted.
+        """
+        pos, _ = self.block_poses()
+        base = pos[self._order[0]]
+        held = self._held_blocks()
+        n = 1
+        for level, bi in enumerate(self._order[1:], start=1):
+            want_z = base[2] + level * self.scene_cfg.block_size
+            adr = self.model.jnt_dofadr[
+                mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, f"{self.block_names[bi]}_free")
+            ]
+            speed = float(np.linalg.norm(self.data.qvel[adr : adr + 3]))
+            placed = (
+                bi not in held
+                and speed < 0.02
+                and abs(pos[bi, 2] - want_z) < STACK_Z_TOL
+                and np.linalg.norm(pos[bi, :2] - base[:2]) < STACK_XY_TOL
+            )
+            if placed:
+                n += 1
+            else:
+                break  # a stack is only as tall as its first gap
+        return n, n == self.scene_cfg.n_blocks
+
+    def _reward(self, n_stacked: int) -> float:
+        n_total = self.scene_cfg.n_blocks
+        reward = float(n_stacked - 1) / (n_total - 1) if n_total > 1 else 1.0
+        if self.task_cfg.reward_mode == "sparse":
+            return reward
+
+        # Shaping toward the current subgoal: reach the next block, then its slot.
+        if n_stacked < n_total:
+            pos, _ = self.block_poses()
+            base = pos[self._order[0]]
+            target_block = self._order[n_stacked]
+            site = self.data.site_xpos[self._site]
+            grasp_pt = pos[target_block] + np.array([0.0, 0.0, PAD_TIP_BELOW_SITE])
+            slot = np.array([base[0], base[1], base[2] + n_stacked * self.scene_cfg.block_size])
+            d_reach = float(np.linalg.norm(site - grasp_pt))
+            d_place = float(np.linalg.norm(pos[target_block] - slot))
+            # Both terms in [0, 1), weighted well below one completed block so shaping
+            # can never dominate actually finishing a level.
+            reward += 0.15 * np.exp(-8.0 * d_reach) / (n_total - 1)
+            reward += 0.25 * np.exp(-8.0 * d_place) / (n_total - 1)
+        return reward
+
+    def settle_and_score(self, steps: int = 45) -> tuple[int, bool]:
+        """Let the tower come to rest, then score it.
+
+        Always use this to judge an episode rather than reading `_stack_progress()` the
+        instant the expert stops. The last block is released a millimetre above the
+        stack, so for a few frames it is still falling (and still counted as held),
+        and a verdict taken right then reports failure on a stack that stands fine.
+        """
+        for _ in range(steps):
+            mujoco.mj_step(self.model, self.data)
+        return self._stack_progress()
+
+    def _info(self) -> dict[str, Any]:
+        n_stacked, success = self._stack_progress()
+        return {
+            "n_stacked": n_stacked,
+            "is_success": success,
+            "steps": self._steps,
+            "block_order": list(self._order),
+        }
+
+    # -- scripted expert ---------------------------------------------------
+    def make_expert(self, cfg: ExpertConfig | None = None) -> StackingExpert:
+        """A scripted demonstrator for this episode. Call after `reset()`."""
+        return StackingExpert(self.kinematics, self.scene_cfg.block_size, cfg).reset(self._order)
+
+
+def _register():
+    if "SO101Stack-v0" not in gym.registry:
+        gym.register(
+            id="SO101Stack-v0",
+            entry_point=f"{__name__}:SO101StackEnv",
+            max_episode_steps=None,  # the env truncates itself via TaskConfig.max_steps
+        )
+
+
+_register()
+
+
+def make_env(n_envs: int = 1, use_async_envs: bool = False, cfg: Any | None = None):
+    """EnvHub entry point.
+
+    `cfg` may be a LeRobot `EnvConfig` (its `gym_kwargs` are used), a plain dict, or
+    None. Returns a `gym.vector.VectorEnv`, as EnvHub requires.
+    """
+    kwargs: dict[str, Any] = {}
+    if cfg is not None:
+        raw = getattr(cfg, "gym_kwargs", cfg)
+        if isinstance(raw, dict):
+            kwargs = dict(raw)
+
+    scene_fields = (
+        "n_blocks",
+        "block_size",
+        "cameras",
+        "image_width",
+        "image_height",
+        "spawn_radius",
+        "spawn_arc_deg",
+    )
+    task_fields = (
+        "max_steps",
+        "reward_mode",
+        "render_camera",
+        "render_width",
+        "render_height",
+        "terminate_on_success",
+    )
+    scene = replace(SceneConfig(), **{k: kwargs[k] for k in scene_fields if k in kwargs})
+    task = replace(TaskConfig(), **{k: kwargs[k] for k in task_fields if k in kwargs})
+    if "max_episode_steps" in kwargs and kwargs["max_episode_steps"]:
+        task = replace(task, max_steps=int(kwargs["max_episode_steps"]))
+    obs_type = kwargs.get("obs_type", "pixels_agent_pos")
+
+    def thunk():
+        return SO101StackEnv(scene=scene, task=task, obs_type=obs_type)
+
+    vec_cls = gym.vector.AsyncVectorEnv if (use_async_envs and n_envs > 1) else gym.vector.SyncVectorEnv
+    return vec_cls([thunk for _ in range(n_envs)])
