@@ -205,7 +205,15 @@ class StackingExpert:
             at(src_site, open_gap, tol=0.004, label=f"descend[{bi}]"),
             at(src_site, hold_gap, settle=cfg.grip_steps, measure_carry=True, label=f"close[{bi}]"),
             at([src_site[0], src_site[1], travel_z], hold_gap, label=f"lift[{bi}]"),
-            at([place_site[0], place_site[1], travel_z], hold_gap, label=f"transit[{bi}]"),
+            # Measure again at the end of the long lateral move, not just after closing:
+            # a clamped block can still creep a few mm in the jaws while being carried,
+            # and a place aimed with a stale offset lands off-centre and topples.
+            at(
+                [place_site[0], place_site[1], travel_z],
+                hold_gap,
+                measure_carry=True,
+                label=f"transit[{bi}]",
+            ),
             at(place_site, hold_gap, tol=0.004, settle=cfg.place_settle, label=f"place[{bi}]"),
             at(place_site, release_gap, settle=cfg.grip_steps, label=f"release[{bi}]"),
             # Opening the jaws frees the block on the MOVING side only -- the fixed jaw

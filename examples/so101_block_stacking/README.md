@@ -9,13 +9,13 @@ train an imitation policy without touching hardware.
 
 **Measured expert success rate** (`demo.py`, random block layouts, no cherry-picking):
 
-| blocks | cube edge | episodes | success  | mean episode |
-| ------ | --------- | -------- | -------- | ------------ |
-| 2      | 20 mm     | 25       | 25/25    | 5.4 s        |
-| 3      | 20 mm     | 100      | 100/100  | 11.9 s       |
-| 4      | 20 mm     | 40       | 40/40    | 18.5 s       |
-| 3      | 25 mm     | 25       | 25/25    | 12.4 s       |
-| 3      | 30 mm     | 25       | 24/25    | 12.4 s       |
+| blocks | cube edge | episodes | success | mean episode |
+| ------ | --------- | -------- | ------- | ------------ |
+| 2      | 20 mm     | 40       | 40/40   | 5.3 s        |
+| 3      | 20 mm     | 300      | 300/300 | 11.9 s       |
+| 4      | 20 mm     | 60       | 60/60   | 18.5 s       |
+| 3      | 25 mm     | 40       | 40/40   | 12.1 s       |
+| 3      | 30 mm     | 40       | 38/40   | 12.7 s       |
 
 An episode runs in about 0.2 s of wall time, so a 50-episode dataset takes well under a
 minute.
@@ -140,8 +140,9 @@ waypoints do not raise an error: the IK returns its closest non-converged guess,
 quietly goes somewhere slightly wrong, and a carried block gets dragged off course. That
 failure mode looks exactly like bad physics and is not.
 
-30 mm cubes work but a 3-high tower puts the last placement at the edge of the envelope,
-which is why one episode in 25 fails. For taller towers, use smaller cubes.
+30 mm cubes mostly work, but a 3-high tower puts the last placement at the edge of the
+envelope, which is where the residual 5% failure rate comes from. For taller towers, use
+smaller cubes.
 
 ## Files
 
