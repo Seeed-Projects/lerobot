@@ -25,6 +25,7 @@ from pathlib import Path
 import numpy as np
 
 from .assets import MAX_GRASPABLE_M, ensure_so101_mjcf
+from .pieces import PIECES, PieceSpec, cube
 
 
 def look_at(eye, target, world_up=(0.0, 0.0, 1.0)) -> str:
@@ -45,14 +46,6 @@ def look_at(eye, target, world_up=(0.0, 0.0, 1.0)) -> str:
     return " ".join(f"{v:.5f}" for v in (*x, *y))
 
 
-# Distinct in both RGB and greyscale, so a policy cannot cheat on brightness alone.
-BLOCK_COLORS = (
-    ("red", "0.86 0.20 0.18 1"),
-    ("blue", "0.20 0.40 0.86 1"),
-    ("green", "0.25 0.70 0.30 1"),
-    ("yellow", "0.95 0.80 0.15 1"),
-)
-
 # The gripper can pinch up to ~40 mm (assets.MAX_GRASPABLE_M). 20 mm is chosen well
 # inside that, for two reasons that have nothing to do with the jaws: a smaller cube
 # leaves more of the arm's cramped vertical workspace for stacking, and a 3-4 block
@@ -67,13 +60,24 @@ WORKSPACE_CENTER = (0.22, 0.0, 0.04)
 @dataclass
 class SceneConfig:
     n_blocks: int = 3
-    block_size: float = DEFAULT_BLOCK_SIZE
-    block_mass: float = 0.02
+    # "cube" or "duplo_2x2" -- see pieces.py.
+    piece: str = "cube"
+    block_size: float = DEFAULT_BLOCK_SIZE  # cube edge; ignored by fixed-size pieces
+    # Colours to spawn, bottom of the finished stack first. None: the first `n_blocks`
+    # of the piece's palette. Setting this overrides `n_blocks`.
+    colors: tuple[str, ...] | None = None
+    # "nearest": the block closest to the robot becomes the base, the rest follow by
+    # distance. "listed": stack in the order given by `colors`.
+    order: str = "nearest"
+    # For interlocking pieces: "studded" models the hollow underside and studs, so a
+    # brick seats over the one below; "solid" is a plain box with studs drawn on.
+    collision: str = "studded"
     # Annulus (metres from the base) that blocks spawn in. Tuned to the reachable
     # top-down workspace measured by `workspace.py`.
     spawn_radius: tuple[float, float] = (0.17, 0.25)
     spawn_arc_deg: tuple[float, float] = (-55.0, 55.0)
-    # Minimum centre-to-centre spacing at reset, so blocks start clearly separated.
+    # Minimum centre-to-centre spacing at reset. Raised automatically for pieces that
+    # need more room for the fingers (see `effective_min_separation`).
     min_separation: float = 0.050
     image_width: int = 320
     image_height: int = 240
@@ -81,33 +85,61 @@ class SceneConfig:
     timestep: float = 1.0 / 600.0  # 20 substeps at 30 Hz control
 
     def __post_init__(self):
-        if self.n_blocks > len(BLOCK_COLORS):
-            raise ValueError(f"n_blocks must be <= {len(BLOCK_COLORS)}")
-        if self.block_size > MAX_GRASPABLE_M:
+        if self.piece not in PIECES:
+            raise ValueError(f"unknown piece {self.piece!r}; choose from {sorted(PIECES)}")
+        if self.order not in ("nearest", "listed"):
+            raise ValueError("order must be 'nearest' or 'listed'")
+        spec = self.spec
+        if self.colors is not None:
+            self.colors = tuple(self.colors)
+            self.n_blocks = len(self.colors)
+            for c in self.colors:
+                spec.rgba(c)  # raises on an unknown colour
+        if not 1 <= self.n_blocks <= len(spec.palette):
+            raise ValueError(f"n_blocks must be between 1 and {len(spec.palette)}")
+        if spec.width > MAX_GRASPABLE_M:
             raise ValueError(
-                f"block_size={self.block_size * 1000:.0f} mm exceeds the SO-101's measured grasp "
+                f"block_size={spec.width * 1000:.0f} mm exceeds the SO-101's measured grasp "
                 f"limit of {MAX_GRASPABLE_M * 1000:.0f} mm. Run "
                 "`python -m examples.so101_block_stacking.calibrate_gripper` to see the jaw curve."
             )
 
+    @property
+    def spec(self) -> PieceSpec:
+        return cube(self.block_size) if self.piece == "cube" else PIECES[self.piece]()
+
+    @property
+    def block_colors(self) -> tuple[str, ...]:
+        return self.colors if self.colors is not None else self.spec.colors[: self.n_blocks]
+
+    @property
+    def effective_min_separation(self) -> float:
+        return max(self.min_separation, self.spec.min_separation)
+
+    @property
+    def task_description(self) -> str:
+        """Natural-language instruction, stored with every recorded frame."""
+        noun = "Duplo brick" if self.piece.startswith("duplo") else "block"
+        names = self.block_colors
+        if self.order == "listed" and len(names) == 2:
+            return f"Put the {names[1]} {noun} on top of the {names[0]} {noun}."
+        if self.order == "listed":
+            return f"Stack the {noun}s from bottom to top: {', '.join(names)}."
+        return f"Stack the {noun}s into a single tower."
+
+
+# Named task presets for the CLIs (`--task`).
+TASKS: dict[str, SceneConfig] = {
+    "cubes": SceneConfig(),
+    "duplo_yellow_on_blue": SceneConfig(piece="duplo_2x2", colors=("blue", "yellow"), order="listed"),
+}
+
 
 def build_scene_xml(cfg: SceneConfig) -> str:
     arm_xml = ensure_so101_mjcf()
-    half = cfg.block_size / 2.0
-
-    blocks = []
-    for i in range(cfg.n_blocks):
-        name, rgba = BLOCK_COLORS[i]
-        # Spawned at a placeholder pose; the env randomises these on reset().
-        blocks.append(f"""
-        <body name="block_{name}" pos="{0.20 + 0.06 * i:.3f} 0 {half:.4f}">
-            <freejoint name="block_{name}_free"/>
-            <inertial pos="0 0 0" mass="{cfg.block_mass}"
-                      diaginertia="{(cfg.block_mass * (2 * half) ** 2 / 6):.3e} {(cfg.block_mass * (2 * half) ** 2 / 6):.3e} {(cfg.block_mass * (2 * half) ** 2 / 6):.3e}"/>
-            <geom name="block_{name}_geom" type="box" size="{half:.4f} {half:.4f} {half:.4f}"
-                  rgba="{rgba}" condim="4" friction="1.0 0.02 0.0002"
-                  solimp="0.95 0.99 0.001" solref="0.005 1"/>
-        </body>""")
+    spec = cfg.spec
+    meshdir = Path(arm_xml).parent / "assets"  # the arm's <compiler meshdir> applies here
+    blocks = "".join(spec.body_xml(color, color, cfg.collision) for color in cfg.block_colors)
 
     return f"""<mujoco model="so101_block_stacking_scene">
     <include file="{Path(arm_xml).name}"/>
@@ -131,6 +163,7 @@ def build_scene_xml(cfg: SceneConfig) -> str:
                  width="512" height="512"/>
         <material name="table" texture="tabletex" texuniform="true" texrepeat="6 6"
                   reflectance="0.05" specular="0.2" shininess="0.3"/>
+        {spec.asset_xml(meshdir)}
     </asset>
 
     <worldbody>
@@ -150,7 +183,7 @@ def build_scene_xml(cfg: SceneConfig) -> str:
         <camera name="front" pos="0.62 0.00 0.30" xyaxes="{look_at((0.62, 0.0, 0.30), WORKSPACE_CENTER)}" fovy="58"/>
         <camera name="side" pos="0.24 -0.48 0.28" xyaxes="{look_at((0.24, -0.48, 0.28), WORKSPACE_CENTER)}" fovy="55"/>
         <camera name="top" pos="0.22 0 0.62" xyaxes="{look_at((0.22, 0.0, 0.62), WORKSPACE_CENTER)}" fovy="55"/>
-{"".join(blocks)}
+{blocks}
     </worldbody>
 </mujoco>
 """

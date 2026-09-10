@@ -41,15 +41,12 @@ from gymnasium import spaces
 from .assets import PAD_TIP_BELOW_SITE
 from .expert import ExpertConfig, StackingExpert, WorldState
 from .kinematics import ALL_JOINTS, SO101Kinematics
-from .scene import BLOCK_COLORS, SceneConfig, write_scene
+from .pieces import wrap_quarter_turn
+from .scene import TASKS, SceneConfig, write_scene
 
 # 20 physics substeps at 1/600 s = 30 Hz control, matching typical LeRobot datasets.
 CONTROL_FPS = 30
 N_SUBSTEPS = 20
-
-# A block counts as stacked when it is this close to its slot above the base block.
-STACK_XY_TOL = 0.009
-STACK_Z_TOL = 0.006
 
 
 @dataclass
@@ -96,8 +93,14 @@ class SO101StackEnv(gym.Env):
         self._site = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_SITE, "grasp_center")
         self._pad_geoms = {"fixed_pad", "moving_pad"}
 
-        self.block_names = [f"block_{c[0]}" for c in BLOCK_COLORS[: self.scene_cfg.n_blocks]]
+        self.spec = self.scene_cfg.spec
+        self.block_names = [f"block_{c}" for c in self.scene_cfg.block_colors]
         self._block_bodies = [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, n) for n in self.block_names]
+        self._pad_ids = {mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, g) for g in self._pad_geoms}
+        self._block_dof = [
+            m.jnt_dofadr[mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, f"{n}_free")]
+            for n in self.block_names
+        ]
         self._block_qpos = [
             m.jnt_qposadr[mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, f"{n}_free")]
             for n in self.block_names
@@ -162,7 +165,7 @@ class SO101StackEnv(gym.Env):
         super().reset(seed=seed)
         rng = self.np_random
         cfg = self.scene_cfg
-        half = cfg.block_size / 2.0
+        half = self.spec.height / 2.0
 
         mujoco.mj_resetData(self.model, self.data)
 
@@ -172,7 +175,7 @@ class SO101StackEnv(gym.Env):
                 r = rng.uniform(*cfg.spawn_radius)
                 a = np.radians(rng.uniform(*cfg.spawn_arc_deg))
                 p = np.array([r * np.cos(a), r * np.sin(a)])
-                if all(np.linalg.norm(p - q) >= cfg.min_separation for q in pts):
+                if all(np.linalg.norm(p - q) >= cfg.effective_min_separation for q in pts):
                     pts.append(p)
                     break
             else:
@@ -190,7 +193,10 @@ class SO101StackEnv(gym.Env):
             mujoco.mj_step(self.model, self.data)
 
         pos, _ = self.block_poses()
-        self._order = list(np.argsort(np.linalg.norm(pos[:, :2], axis=1)))
+        if cfg.order == "listed":
+            self._order = list(range(cfg.n_blocks))  # as given in `colors`, bottom first
+        else:
+            self._order = [int(i) for i in np.argsort(np.linalg.norm(pos[:, :2], axis=1))]
         self._steps = 0
         return self._observation(), self._info()
 
@@ -211,6 +217,12 @@ class SO101StackEnv(gym.Env):
         cam = self.task_cfg.render_camera
         r = self._renderer(self.task_cfg.render_width, self.task_cfg.render_height)
         r.update_scene(self.data, camera=cam)
+        return r.render()
+
+    def render_view(self, camera: mujoco.MjvCamera):
+        """Render from an arbitrary free camera, at the task's render resolution."""
+        r = self._renderer(self.task_cfg.render_width, self.task_cfg.render_height)
+        r.update_scene(self.data, camera=camera)
         return r.render()
 
     def close(self):
@@ -240,16 +252,18 @@ class SO101StackEnv(gym.Env):
     def _held_blocks(self) -> set[int]:
         """Indices of blocks currently in contact with a gripper pad."""
         held: set[int] = set()
+        body_to_block = {b: k for k, b in enumerate(self._block_bodies)}
         for ci in range(self.data.ncon):
             c = self.data.contact[ci]
-            g1 = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_GEOM, c.geom1) or ""
-            g2 = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_GEOM, c.geom2) or ""
-            if not (g1 in self._pad_geoms or g2 in self._pad_geoms):
+            if c.geom1 in self._pad_ids:
+                other = c.geom2
+            elif c.geom2 in self._pad_ids:
+                other = c.geom1
+            else:
                 continue
-            other = g2 if g1 in self._pad_geoms else g1
-            for k, name in enumerate(self.block_names):
-                if other == f"{name}_geom":
-                    held.add(k)
+            k = body_to_block.get(int(self.model.geom_bodyid[other]))
+            if k is not None:
+                held.add(k)
         return held
 
     def _stack_progress(self) -> tuple[int, bool]:
@@ -264,21 +278,23 @@ class SO101StackEnv(gym.Env):
         still holding it up -- and a tower supported by the gripper is not a tower. It
         also has to be nearly at rest, so a block mid-topple is not counted.
         """
-        pos, _ = self.block_poses()
-        base = pos[self._order[0]]
+        pos, yaw = self.block_poses()
+        spec = self.spec
+        base_i = self._order[0]
+        base = pos[base_i]
         held = self._held_blocks()
         n = 1
         for level, bi in enumerate(self._order[1:], start=1):
-            want_z = base[2] + level * self.scene_cfg.block_size
-            adr = self.model.jnt_dofadr[
-                mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_JOINT, f"{self.block_names[bi]}_free")
-            ]
+            want_z = base[2] + level * spec.height
+            adr = self._block_dof[bi]
             speed = float(np.linalg.norm(self.data.qvel[adr : adr + 3]))
+            aligned = spec.yaw_tol is None or abs(wrap_quarter_turn(yaw[bi] - yaw[base_i])) < spec.yaw_tol
             placed = (
                 bi not in held
                 and speed < 0.02
-                and abs(pos[bi, 2] - want_z) < STACK_Z_TOL
-                and np.linalg.norm(pos[bi, :2] - base[:2]) < STACK_XY_TOL
+                and aligned
+                and abs(pos[bi, 2] - want_z) < spec.z_tol
+                and np.linalg.norm(pos[bi, :2] - base[:2]) < spec.xy_tol
             )
             if placed:
                 n += 1
@@ -299,7 +315,7 @@ class SO101StackEnv(gym.Env):
             target_block = self._order[n_stacked]
             site = self.data.site_xpos[self._site]
             grasp_pt = pos[target_block] + np.array([0.0, 0.0, PAD_TIP_BELOW_SITE])
-            slot = np.array([base[0], base[1], base[2] + n_stacked * self.scene_cfg.block_size])
+            slot = np.array([base[0], base[1], base[2] + n_stacked * self.spec.height])
             d_reach = float(np.linalg.norm(site - grasp_pt))
             d_place = float(np.linalg.norm(pos[target_block] - slot))
             # Both terms in [0, 1), weighted well below one completed block so shaping
@@ -332,7 +348,10 @@ class SO101StackEnv(gym.Env):
     # -- scripted expert ---------------------------------------------------
     def make_expert(self, cfg: ExpertConfig | None = None) -> StackingExpert:
         """A scripted demonstrator for this episode. Call after `reset()`."""
-        return StackingExpert(self.kinematics, self.scene_cfg.block_size, cfg).reset(self._order)
+        spec = self.spec
+        return StackingExpert(
+            self.kinematics, spec.width, cfg, block_height=spec.height, align_yaw=spec.align_yaw
+        ).reset(self._order)
 
 
 def _register():
@@ -361,6 +380,10 @@ def make_env(n_envs: int = 1, use_async_envs: bool = False, cfg: Any | None = No
 
     scene_fields = (
         "n_blocks",
+        "piece",
+        "colors",
+        "order",
+        "collision",
         "block_size",
         "cameras",
         "image_width",
@@ -376,7 +399,8 @@ def make_env(n_envs: int = 1, use_async_envs: bool = False, cfg: Any | None = No
         "render_height",
         "terminate_on_success",
     )
-    scene = replace(SceneConfig(), **{k: kwargs[k] for k in scene_fields if k in kwargs})
+    base_scene = TASKS[kwargs["task"]] if "task" in kwargs else SceneConfig()
+    scene = replace(base_scene, **{k: kwargs[k] for k in scene_fields if k in kwargs})
     task = replace(TaskConfig(), **{k: kwargs[k] for k in task_fields if k in kwargs})
     if "max_episode_steps" in kwargs and kwargs["max_episode_steps"]:
         task = replace(task, max_steps=int(kwargs["max_episode_steps"]))

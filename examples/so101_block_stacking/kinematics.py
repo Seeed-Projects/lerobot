@@ -55,6 +55,11 @@ def _rotvec(rot: np.ndarray) -> np.ndarray:
     return v
 
 
+# The 8 corners of a unit box (scaled by a geom's half-sizes) and its 12 edges.
+_BOX_CORNERS = np.array([[sx, sy, sz] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)], dtype=float)
+_BOX_EDGES = [(i, j) for i in range(8) for j in range(i + 1, 8) if bin(i ^ j).count("1") == 1]
+
+
 def yaw_axis(angle: float) -> np.ndarray:
     """Horizontal unit vector at `angle` radians from +x, for use as `jaw_axis`."""
     return np.array([np.cos(angle), np.sin(angle), 0.0])
@@ -100,6 +105,9 @@ class SO101Kinematics:
         self.gripper_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, GRIPPER_JOINT)
         self.gripper_qpos_adr = model.jnt_qposadr[self.gripper_id]
         self.gripper_limits = model.jnt_range[self.gripper_id].copy()
+        self.fixed_pad_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "fixed_pad")
+        self.moving_pad_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "moving_pad")
+        self._grip_cache: dict[tuple[float, float], float] = {}
 
     # -- forward -----------------------------------------------------------
     def forward(self, q_arm: np.ndarray, q_gripper: float = 0.0):
@@ -239,10 +247,82 @@ class SO101Kinematics:
         return np.array([pan, -0.6, 1.0, 0.6, 0.0])
 
     # -- gripper -----------------------------------------------------------
-    def gripper_angle_for_gap(self, gap_m: float) -> float:
-        """Invert the measured jaw-gap curve (linear fit over the parallel range)."""
-        from .assets import GRIPPER_ANGLE_TO_GAP_M
+    def jaw_opening(self, angle: float, depth: float) -> tuple[float, float]:
+        """(gap, centre) of the jaw opening at `depth` metres below the grasp site.
 
-        angles = np.array(sorted(GRIPPER_ANGLE_TO_GAP_M))
-        gaps = np.array([GRIPPER_ANGLE_TO_GAP_M[a] for a in angles])
-        return float(np.clip(np.interp(gap_m, gaps, angles), *self.gripper_limits))
+        Both are along the jaw axis (the site's +x); `centre` is relative to the site.
+
+        The gap is height-dependent, and that matters. The moving jaw is a finger on a
+        hinge above the pads, so once it opens past a few degrees its pad is tilted by
+        the same angle: leaning inward at the top, splayed outward at the tip. The
+        *closest* approach between the pads is then up near the hinge, while an object
+        sitting on the table is pinched much lower down, where the jaws are wider. For
+        a 32 mm Duplo brick the difference is ~9 mm: a grip commanded from the
+        closest-approach gap closes on air beside the brick without touching it.
+
+        Computed from the pad boxes in the model, so it tracks any pad change.
+        """
+        m, d = self.model, self._data
+        d.qpos[self.gripper_qpos_adr] = angle
+        mujoco.mj_kinematics(m, d)
+        site_rot = d.site_xmat[self.site_id].reshape(3, 3)
+        site_pos = d.site_xpos[self.site_id]
+
+        def section(gid: int) -> tuple[float, float]:
+            rot = d.geom_xmat[gid].reshape(3, 3)
+            corners = (_BOX_CORNERS * m.geom_size[gid]) @ rot.T + d.geom_xpos[gid]
+            local = (corners - site_pos) @ site_rot
+            zs = local[:, 2]
+            # A pad lying entirely above (or below) this depth is judged by its nearest
+            # edge; for clearance that is the conservative answer.
+            zc = float(np.clip(-depth, zs.min(), zs.max()))
+            xs = []
+            for a, b in _BOX_EDGES:
+                za, zb = zs[a], zs[b]
+                if za == zb:
+                    if za == zc:
+                        xs += [local[a, 0], local[b, 0]]
+                elif (za - zc) * (zb - zc) <= 0:
+                    t = (zc - za) / (zb - za)
+                    xs.append(local[a, 0] + t * (local[b, 0] - local[a, 0]))
+            return min(xs), max(xs)
+
+        _, fixed_face = section(self.fixed_pad_id)
+        moving_face, _ = section(self.moving_pad_id)
+        return moving_face - fixed_face, 0.5 * (moving_face + fixed_face)
+
+    def gripper_angle_for_gap(self, gap_m: float, depth: float | None = None) -> float:
+        """Gripper angle that opens the jaws to `gap_m`.
+
+        With `depth`, the gap is measured at that depth below the grasp site (see
+        `jaw_opening`) -- use the height at which the object will actually be pinched.
+        Without it, falls back to the closest-approach curve in `assets.py`, which is
+        only accurate while the pads are near parallel (small objects).
+        """
+        lo, hi = (float(v) for v in self.gripper_limits)
+        if depth is None:
+            from .assets import GRIPPER_ANGLE_TO_GAP_M
+
+            angles = np.array(sorted(GRIPPER_ANGLE_TO_GAP_M))
+            gaps = np.array([GRIPPER_ANGLE_TO_GAP_M[a] for a in angles])
+            return float(np.clip(np.interp(gap_m, gaps, angles), lo, hi))
+
+        key = (round(gap_m, 5), round(depth, 5))
+        if key in self._grip_cache:
+            return self._grip_cache[key]
+        # Gap grows monotonically with the angle at any fixed depth: bisect.
+        if gap_m <= self.jaw_opening(lo, depth)[0]:
+            angle = lo
+        elif gap_m >= self.jaw_opening(hi, depth)[0]:
+            angle = hi
+        else:
+            a, b = lo, hi
+            for _ in range(40):
+                mid = 0.5 * (a + b)
+                if self.jaw_opening(mid, depth)[0] < gap_m:
+                    a = mid
+                else:
+                    b = mid
+            angle = 0.5 * (a + b)
+        self._grip_cache[key] = angle
+        return angle

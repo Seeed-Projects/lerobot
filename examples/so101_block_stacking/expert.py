@@ -29,6 +29,11 @@ errors compound -- the gripper nudges the base block a few mm while working arou
 and the block shifts slightly as the jaws close -- and a ~7 mm placement error is
 already enough to topple a 20 mm cube when the jaws open.
 
+For interlocking pieces (Duplo) the carried brick must also be *turned* to line up with
+the one below: its cavity only drops over the studs if the two footprints agree to
+within a few degrees. The carried pose is therefore tracked in the grasp-site frame, so
+that rotating the wrist moves the brick predictably.
+
 The expert reads privileged state (exact block poses). That is fine, and normal for a
 demonstrator: the *policy* trained on its output sees only images and joint angles.
 """
@@ -39,8 +44,9 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .assets import PAD_TIP_BELOW_SITE, jaw_center_offset
+from .assets import PAD_TIP_BELOW_SITE
 from .kinematics import SO101Kinematics, block_grasp_yaw, yaw_axis
+from .pieces import wrap_quarter_turn
 
 
 @dataclass
@@ -58,6 +64,7 @@ class Waypoint:
     pos: np.ndarray | None = None  # Cartesian target for the grasp site
     jaw_axis: np.ndarray | None = None  # world direction the jaws close along
     gripper_gap: float | None = None  # commanded jaw gap, metres
+    grip_depth: float | None = None  # depth below the site at which that gap is measured
     settle: int = 0  # extra control steps to hold once reached
     tol: float = 0.006  # joint-space tolerance to call it reached
     label: str = ""
@@ -102,12 +109,27 @@ class ExpertConfig:
     stall_timeout: int = 260  # control steps before a waypoint is abandoned
 
 
+def _rot_z(yaw: float, v: np.ndarray) -> np.ndarray:
+    c, s = np.cos(yaw), np.sin(yaw)
+    return np.array([c * v[0] - s * v[1], s * v[0] + c * v[1], v[2]])
+
+
 class StackingExpert:
     """Generates joint-position actions that pick blocks and stack them."""
 
-    def __init__(self, kinematics: SO101Kinematics, block_size: float, cfg: ExpertConfig | None = None):
+    def __init__(
+        self,
+        kinematics: SO101Kinematics,
+        block_width: float,
+        cfg: ExpertConfig | None = None,
+        *,
+        block_height: float | None = None,
+        align_yaw: bool = False,
+    ):
         self.ik = kinematics
-        self.block_size = block_size
+        self.block_width = block_width  # face-to-face span the jaws close on
+        self.block_height = block_width if block_height is None else block_height  # stacking pitch
+        self.align_yaw = align_yaw
         self.cfg = cfg or ExpertConfig()
         self._order: list[int] = []
         self._level = 0
@@ -118,7 +140,9 @@ class StackingExpert:
         self._q_cmd: np.ndarray | None = None
         self._cart = np.zeros(3)  # interpolated Cartesian command
         self._yaw = 0.0  # interpolated jaw-axis yaw
-        self._axis = np.array([1.0, 0.0, 0.0])
+        # Carried block's pose in the grasp-site frame (x along the jaw axis, z up).
+        self._carry_rel = np.zeros(3)
+        self._carry_yaw = 0.0
         self._back_off = 0.0
         self._finished = False
 
@@ -143,7 +167,30 @@ class StackingExpert:
         table: the pads reach PAD_TIP_BELOW_SITE below the site, which is more than half
         a 20 mm block.
         """
-        return max(self.block_size / 2.0, PAD_TIP_BELOW_SITE + self.cfg.tip_clearance)
+        return max(self.block_height / 2.0, PAD_TIP_BELOW_SITE + self.cfg.tip_clearance)
+
+    def _site_yaw(self, q: np.ndarray) -> float:
+        _, rot = self.ik.forward(np.asarray(q, float)[:5])
+        return float(np.arctan2(rot[1, 0], rot[0, 0]))
+
+    def _place_pose(self, state: WorldState, site_yaw_now: float) -> tuple[float, np.ndarray]:
+        """Site yaw and position that put the carried block into its slot.
+
+        The slot is directly above the supporting block's *current* pose. With
+        `align_yaw`, the wrist turns so the carried block's footprint matches the one
+        below; of the four equivalent yaws of a square, the one needing the least
+        rotation from the present wrist angle is chosen.
+        """
+        below = self._order[self._level - 1]
+        support = np.asarray(state.block_pos[below], float)
+        dest = support + np.array([0.0, 0.0, self.block_height])
+        if self.align_yaw:
+            want = float(state.block_yaw[below]) - self._carry_yaw
+            site_yaw = site_yaw_now + wrap_quarter_turn(want - site_yaw_now)
+        else:
+            site_yaw = site_yaw_now
+        site = dest - _rot_z(site_yaw, self._carry_rel) + np.array([0.0, 0.0, self.cfg.place_gap])
+        return site_yaw, site
 
     def plan_block(self, state: WorldState) -> list[Waypoint]:
         """Waypoints for picking `self._order[self._level]` and placing it on the stack.
@@ -152,43 +199,51 @@ class StackingExpert:
         blocks are absorbed instead of accumulating.
         """
         cfg = self.cfg
-        half = self.block_size / 2.0
+        half = self.block_height / 2.0
         bi = self._order[self._level]
-        below = self._order[self._level - 1]  # the block we are stacking onto
-
         src = np.asarray(state.block_pos[bi], float)
-        # Place relative to where the supporting block *actually* is right now.
-        support = np.asarray(state.block_pos[below], float)
-        dest = np.array([support[0], support[1], support[2] + self.block_size])
 
         radial = float(np.arctan2(src[1], src[0]))
-        axis = yaw_axis(block_grasp_yaw(float(state.block_yaw[bi]), prefer=radial))
-        self._axis = axis
+        grasp_yaw = block_grasp_yaw(float(state.block_yaw[bi]), prefer=radial)
+        axis = yaw_axis(grasp_yaw)
 
         grasp_z = self.grasp_height
-        hold_gap = self.block_size - 2 * cfg.grasp_inset
-        open_gap = self.block_size + cfg.open_margin
-        release_gap = self.block_size + cfg.release_margin
+        hold_gap = self.block_width - 2 * cfg.grasp_inset
+        open_gap = self.block_width + cfg.open_margin
+        release_gap = self.block_width + cfg.release_margin
         # Opening frees the block on the moving side only, so the whole release margin is
         # the room available to slide back into. Leave 2 mm of it unused.
-        back_off = min(cfg.back_off, cfg.release_margin - 0.002)
-        self._back_off = back_off
+        self._back_off = min(cfg.back_off, cfg.release_margin - 0.002)
+
+        # Every jaw gap is set at the block's TOP EDGE. Past a few degrees the moving pad
+        # is tilted, splaying outward below that, so the top edge is both where the jaws
+        # are tightest around the block (the clearance that matters on approach) and
+        # where the moving pad first touches it (the gap that decides whether it grips).
+        depth = max(grasp_z - self.block_height, 0.0)
+        ik = self.ik
 
         # Where to drive the *site* so the block ends up centred between the pads. Only
-        # the moving jaw moves, so the opening's centre shifts with the gap; ignoring
-        # this puts the block a couple of mm inside the fixed pad on approach.
-        src_site = np.array([src[0], src[1], grasp_z]) - jaw_center_offset(open_gap) * axis
+        # the moving jaw moves, so the opening's centre is not on the site, and it moves
+        # with the gap; ignoring this puts the block inside the fixed pad on approach.
+        _, open_centre = ik.jaw_opening(ik.gripper_angle_for_gap(open_gap, depth), depth)
+        src_site = np.array([src[0], src[1], grasp_z]) - open_centre * axis
 
-        # Provisional carry offset from geometry. Replaced by a measurement once the
-        # jaws actually close -- see `_apply_carry_measurement`.
-        carry = jaw_center_offset(hold_gap) * axis + np.array([0.0, 0.0, grasp_z - half])
-        place_site = dest + carry + np.array([0.0, 0.0, cfg.place_gap])
+        # Provisional carry pose from geometry: the block ends up pressed against the
+        # fixed pad, so its centre sits half a block width from that pad's face.
+        # Replaced by a measurement once the jaws actually close.
+        hold_g, hold_c = ik.jaw_opening(ik.gripper_angle_for_gap(hold_gap, depth), depth)
+        fixed_face = hold_c - hold_g / 2
+        self._carry_rel = np.array([fixed_face + self.block_width / 2, 0.0, half - grasp_z])
+        self._carry_yaw = wrap_quarter_turn(float(state.block_yaw[bi]) - grasp_yaw)
+        place_yaw, place_site = self._place_pose(state, grasp_yaw)
+        place_axis = yaw_axis(place_yaw)
 
-        def at(p, gap, **kw):
+        def at(p, gap, jaw=axis, **kw):
             return Waypoint(
                 pos=np.asarray(p, float),
-                jaw_axis=axis,
+                jaw_axis=jaw,
                 gripper_gap=gap,
+                grip_depth=depth,
                 settle=kw.pop("settle", cfg.settle_steps),
                 **kw,
             )
@@ -198,6 +253,7 @@ class StackingExpert:
         # Travel must also clear the stack we are about to add to, which for tall stacks
         # rises above the nominal transit height.
         travel_z = max(cfg.transit_height, place_site[2] + cfg.stack_clearance)
+        back = place_site - self._back_off * place_axis
         return [
             # Rise in place first, so the very first lateral move also starts high.
             at([state.site_pos[0], state.site_pos[1], travel_z], open_gap, label=f"rise[{bi}]"),
@@ -205,33 +261,29 @@ class StackingExpert:
             at(src_site, open_gap, tol=0.004, label=f"descend[{bi}]"),
             at(src_site, hold_gap, settle=cfg.grip_steps, measure_carry=True, label=f"close[{bi}]"),
             at([src_site[0], src_site[1], travel_z], hold_gap, label=f"lift[{bi}]"),
-            # Measure again at the end of the long lateral move, not just after closing:
-            # a clamped block can still creep a few mm in the jaws while being carried,
-            # and a place aimed with a stale offset lands off-centre and topples.
+            # The wrist turns to the place yaw during this move. Measure again at its end,
+            # not just after closing: a clamped block can still creep a few mm in the jaws
+            # while being carried and turned, and a place aimed with a stale offset lands
+            # off-centre -- which topples a cube and fails to seat a brick.
             at(
                 [place_site[0], place_site[1], travel_z],
                 hold_gap,
+                jaw=place_axis,
                 measure_carry=True,
                 label=f"transit[{bi}]",
             ),
-            at(place_site, hold_gap, tol=0.004, settle=cfg.place_settle, label=f"place[{bi}]"),
-            at(place_site, release_gap, settle=cfg.grip_steps, label=f"release[{bi}]"),
+            at(
+                place_site, hold_gap, jaw=place_axis, tol=0.004, settle=cfg.place_settle, label=f"place[{bi}]"
+            ),
+            at(place_site, release_gap, jaw=place_axis, settle=cfg.grip_steps, label=f"release[{bi}]"),
             # Opening the jaws frees the block on the MOVING side only -- the fixed jaw
             # does not move, so the block is left resting against it with zero clearance.
             # Lifting from here drags the block off the stack by its fixed-pad face (a
             # ~1.5 N contact, and the single biggest cause of failed stacks). Slide the
             # gripper back along the jaw axis first to break that contact, and only then
-            # go up. Must stay under the moving-side clearance, release_gap - block_size.
-            at(place_site - back_off * axis, release_gap, settle=cfg.settle_steps, label=f"backoff[{bi}]"),
-            at(
-                [
-                    place_site[0] - back_off * axis[0],
-                    place_site[1] - back_off * axis[1],
-                    travel_z,
-                ],
-                open_gap,
-                label=f"retreat[{bi}]",
-            ),
+            # go up. Must stay under the moving-side clearance, release_gap - block_width.
+            at(back, release_gap, jaw=place_axis, settle=cfg.settle_steps, label=f"backoff[{bi}]"),
+            at([back[0], back[1], travel_z], open_gap, jaw=place_axis, label=f"retreat[{bi}]"),
         ]
 
     def _apply_carry_measurement(self, state: WorldState):
@@ -241,29 +293,34 @@ class StackingExpert:
         exactly where it was contacted. Measuring beats predicting: this converts a
         ~3 mm systematic placement error into a sub-mm one, which is the difference
         between a stack that stands and one that topples on release.
+
+        The measurement is stored in the site frame, so it stays valid when the wrist
+        then turns to line the block up with the one below.
         """
         bi = self._order[self._level]
-        below = self._order[self._level - 1]
-        measured = np.asarray(state.block_pos[bi], float) - np.asarray(state.site_pos, float)
-        support = np.asarray(state.block_pos[below], float)
-        dest = np.array([support[0], support[1], support[2] + self.block_size])
-        place_site = dest - measured + np.array([0.0, 0.0, self.cfg.place_gap])
+        site_yaw_now = self._site_yaw(state.q)
+        delta = np.asarray(state.block_pos[bi], float) - np.asarray(state.site_pos, float)
+        self._carry_rel = _rot_z(-site_yaw_now, delta)
+        self._carry_yaw = wrap_quarter_turn(float(state.block_yaw[bi]) - site_yaw_now)
 
+        place_yaw, place_site = self._place_pose(state, site_yaw_now)
+        axis = yaw_axis(place_yaw)
         cfg = self.cfg
         travel_z = max(cfg.transit_height, place_site[2] + cfg.stack_clearance)
-        axis = self._axis
+        back = place_site - self._back_off * axis
         for wp in self._wps[self._idx + 1 :]:
+            if wp.label.startswith("lift"):
+                wp.pos = np.array([wp.pos[0], wp.pos[1], travel_z])
+                continue
+            wp.jaw_axis = axis
             if wp.label.startswith("transit"):
                 wp.pos = np.array([place_site[0], place_site[1], travel_z])
             elif wp.label.startswith(("place", "release")):
                 wp.pos = place_site.copy()
             elif wp.label.startswith("backoff"):
-                wp.pos = place_site - self._back_off * axis
+                wp.pos = back.copy()
             elif wp.label.startswith("retreat"):
-                back = place_site - self._back_off * axis
                 wp.pos = np.array([back[0], back[1], travel_z])
-            elif wp.label.startswith("lift"):
-                wp.pos = np.array([wp.pos[0], wp.pos[1], travel_z])
 
     # -- execution ---------------------------------------------------------
     @property
@@ -291,8 +348,7 @@ class StackingExpert:
             # the yaw at zero instead makes the first command ask for a wrist rotation
             # the arm is not at, so the very first move carries an avoidable jerk.
             self._cart = np.asarray(state.site_pos, float).copy()
-            _, rot = self.ik.forward(q_now[:5])
-            self._yaw = float(np.arctan2(rot[1, 0], rot[0, 0]))
+            self._yaw = self._site_yaw(q_now)
         if self._finished:
             return self._q_cmd.copy()
 
@@ -322,7 +378,7 @@ class StackingExpert:
         self._q_cmd[:5] += np.clip(res.qpos - self._q_cmd[:5], -arm_step, arm_step)
 
         if wp.gripper_gap is not None:
-            g_target = self.ik.gripper_angle_for_gap(wp.gripper_gap)
+            g_target = self.ik.gripper_angle_for_gap(wp.gripper_gap, wp.grip_depth)
             grip_step = cfg.gripper_speed * control_dt
             self._q_cmd[5] += np.clip(g_target - self._q_cmd[5], -grip_step, grip_step)
             grip_reached = abs(g_target - self._q_cmd[5]) < 1e-4

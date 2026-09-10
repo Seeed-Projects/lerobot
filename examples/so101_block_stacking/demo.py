@@ -24,6 +24,10 @@ MUJOCO_GL=egl python -m examples.so101_block_stacking.demo --video stack.mp4
 
 # measure the expert's success rate
 MUJOCO_GL=egl python -m examples.so101_block_stacking.demo --episodes 25 --quiet
+
+# Duplo: put the yellow 2x2 brick on the blue one, filmed close up
+MUJOCO_GL=egl python -m examples.so101_block_stacking.demo --task duplo_yellow_on_blue \
+    --camera closeup --video duplo.mp4
 """
 
 from __future__ import annotations
@@ -31,12 +35,33 @@ from __future__ import annotations
 import argparse
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
+import mujoco
 import numpy as np
 
 from .env import CONTROL_FPS, SO101StackEnv, TaskConfig
-from .scene import SceneConfig
+from .scene import TASKS, SceneConfig
+
+
+def closeup_camera(env: SO101StackEnv) -> mujoco.MjvCamera:
+    """A free camera framed on the stack, from the far side of the table.
+
+    The fixed scene cameras are placed for policy observations and see the whole
+    workspace; this one is for humans watching a single stack being built. It is aimed
+    at the base block, set back far enough to keep the carried block in frame, and
+    turned 40 degrees off the robot's line of sight so the arm does not hide the stack.
+    """
+    base = env.block_poses()[0][env._order[0]]
+    toward_robot = np.degrees(np.arctan2(-base[1], -base[0]))
+    cam = mujoco.MjvCamera()
+    cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+    cam.lookat[:] = [base[0], base[1], base[2] + 0.03]
+    cam.distance = 0.36
+    cam.azimuth = toward_robot + 180.0 + 40.0
+    cam.elevation = -22.0
+    return cam
 
 
 def rollout(env: SO101StackEnv, seed: int, collect_frames: str | None = None, verbose: bool = True):
@@ -44,6 +69,11 @@ def rollout(env: SO101StackEnv, seed: int, collect_frames: str | None = None, ve
     env.reset(seed=seed)
     expert = env.make_expert()
     frames: list[np.ndarray] = []
+    view = closeup_camera(env) if collect_frames == "closeup" else None
+
+    def grab():
+        return env.render_view(view) if view is not None else env.render()
+
     phase = None
     info: dict = {}
     step = 0
@@ -55,14 +85,14 @@ def rollout(env: SO101StackEnv, seed: int, collect_frames: str | None = None, ve
         action = expert.act(env.world_state(), 1.0 / CONTROL_FPS)
         _obs, _reward, terminated, truncated, info = env.step(action)
         if collect_frames:
-            frames.append(env.render())
+            frames.append(grab())
         if expert.done or terminated or truncated:
             break
 
     # Let the tower settle so the verdict reflects a stack that actually stands.
     n_stacked, success = env.settle_and_score()
     if collect_frames:
-        frames.extend(env.render() for _ in range(10))
+        frames.extend(grab() for _ in range(20))  # hold the final frame so the result is visible
     return success, n_stacked, step, frames
 
 
@@ -95,20 +125,26 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--episodes", type=int, default=1)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--blocks", type=int, default=3)
-    ap.add_argument("--block-size", type=float, default=None, help="cube edge, metres")
-    ap.add_argument("--camera", default="front", choices=["front", "side", "top", "wrist"])
+    ap.add_argument("--task", default="cubes", choices=sorted(TASKS), help="named task preset")
+    ap.add_argument("--blocks", type=int, default=None, help="cubes task: number of cubes")
+    ap.add_argument("--block-size", type=float, default=None, help="cubes task: cube edge, metres")
+    ap.add_argument("--collision", choices=["studded", "solid"], default=None, help="Duplo collision model")
+    ap.add_argument("--camera", default="front", choices=["front", "side", "top", "wrist", "closeup"])
     ap.add_argument("--video", type=Path, default=None, help="write an mp4 here")
     ap.add_argument("--gif", type=Path, default=None, help="write a gif here")
     ap.add_argument("--viewer", action="store_true", help="open the interactive MuJoCo viewer")
     ap.add_argument("--quiet", action="store_true", help="only print the summary")
     args = ap.parse_args(argv)
 
-    scene_kwargs = {"n_blocks": args.blocks}
-    if args.block_size:
-        scene_kwargs["block_size"] = args.block_size
-    scene = SceneConfig(**scene_kwargs)
-    task = TaskConfig(render_camera=args.camera)
+    overrides = {}
+    if args.blocks is not None:
+        overrides["n_blocks"] = args.blocks
+    if args.block_size is not None:
+        overrides["block_size"] = args.block_size
+    if args.collision is not None:
+        overrides["collision"] = args.collision
+    scene = replace(TASKS[args.task], **overrides)
+    task = TaskConfig(render_camera="front" if args.camera == "closeup" else args.camera)
 
     if args.viewer:
         return _run_viewer(scene, task, args.seed)
