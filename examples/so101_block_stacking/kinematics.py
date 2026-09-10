@@ -60,6 +60,10 @@ _BOX_CORNERS = np.array([[sx, sy, sz] for sx in (-1, 1) for sy in (-1, 1) for sz
 _BOX_EDGES = [(i, j) for i in range(8) for j in range(i + 1, 8) if bin(i ^ j).count("1") == 1]
 
 
+def _wrap(angle: float) -> float:
+    return float(np.arctan2(np.sin(angle), np.cos(angle)))
+
+
 def yaw_axis(angle: float) -> np.ndarray:
     """Horizontal unit vector at `angle` radians from +x, for use as `jaw_axis`."""
     return np.array([np.cos(angle), np.sin(angle), 0.0])
@@ -108,6 +112,13 @@ class SO101Kinematics:
         self.fixed_pad_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "fixed_pad")
         self.moving_pad_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "moving_pad")
         self._grip_cache: dict[tuple[float, float], float] = {}
+        # With the fingers pointing down, the jaw yaw is shoulder_pan +/- wrist_roll: the
+        # grasp site sits on the wrist-roll axis, which is also the approach axis, so
+        # wrist_roll turns the jaws and moves nothing else. Its sign, measured once:
+        q = np.array([0.0, -0.1, 0.7, 0.97, 0.0])
+        y0 = self.yaw_of(q)
+        q[4] += 0.1
+        self.roll_sign = 1.0 if _wrap(self.yaw_of(q) - y0) > 0 else -1.0
 
     # -- forward -----------------------------------------------------------
     def forward(self, q_arm: np.ndarray, q_gripper: float = 0.0):
@@ -245,6 +256,37 @@ class SO101Kinematics:
         pan = np.arctan2(-target_pos[1], target_pos[0])
         pan = float(np.clip(pan, *self.limits[0]))
         return np.array([pan, -0.6, 1.0, 0.6, 0.0])
+
+    def yaw_of(self, q_arm: np.ndarray) -> float:
+        """World yaw of the jaw axis (the site's +x) for the given arm angles."""
+        _, rot = self.forward(q_arm)
+        return float(np.arctan2(rot[1, 0], rot[0, 0]))
+
+    def roll_for_yaw(
+        self, q_arm: np.ndarray, yaw: float, near: float | None = None, clamp: bool = False
+    ) -> float | None:
+        """The `wrist_roll` that turns the jaws to `yaw`, holding the other four joints.
+
+        Because wrist_roll moves neither the grasp site nor the approach axis, the jaw yaw
+        can be *set* rather than solved for. Asking the IK to find it instead is what
+        fails: seeded from the previous solution, it gets pinned against the roll limit
+        whenever the turn requested goes the wrong way round, and position tracking
+        stalls behind it.
+
+        Of the equivalent angles (2*pi apart) inside the joint range, returns the one
+        nearest `near`; None if there is none, or with `clamp` the nearest, clipped.
+        """
+        q = np.array(q_arm, float)
+        base = q[4] + self.roll_sign * _wrap(yaw - self.yaw_of(q))
+        lo, hi = (float(v) for v in self.limits[4])
+        near = float(q[4]) if near is None else float(near)
+        cands = [base + k * 2.0 * np.pi for k in (-2, -1, 0, 1, 2)]
+        inside = [c for c in cands if lo <= c <= hi]
+        if inside:
+            return float(min(inside, key=lambda c: abs(c - near)))
+        if not clamp:
+            return None
+        return float(np.clip(min(cands, key=lambda c: abs(c - near)), lo, hi))
 
     # -- gripper -----------------------------------------------------------
     def jaw_opening(self, angle: float, depth: float) -> tuple[float, float]:

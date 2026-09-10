@@ -23,16 +23,17 @@ geometry are all demonstrably correct. Second, it produces the demonstration dat
 imitation policies (ACT, diffusion, SmolVLA) train on.
 
 The expert is a waypoint state machine, but a **closed-loop** one: it re-reads world
-state before planning each pick, and measures where the block actually ended up in its
-jaws before planning the place. Both matter more than they sound. Open-loop, two small
-errors compound -- the gripper nudges the base block a few mm while working around it,
-and the block shifts slightly as the jaws close -- and a ~7 mm placement error is
-already enough to topple a 20 mm cube when the jaws open.
+state before planning each pick, again from directly above the block, after the jaws
+close, and at the end of the carry. Each matters. Open-loop, small errors compound --
+the gripper nudges a block while working around it, the block shifts as the jaws close,
+it creeps in the jaws while carried -- and a ~7 mm placement error is already enough to
+topple a 20 mm cube, or to land a Duplo brick on top of the studs instead of over them.
 
-For interlocking pieces (Duplo) the carried brick must also be *turned* to line up with
-the one below: its cavity only drops over the studs if the two footprints agree to
-within a few degrees. The carried pose is therefore tracked in the grasp-site frame, so
-that rotating the wrist moves the brick predictably.
+Motion is split along the arm's own structure. Position (and keeping the fingers
+pointing down) is solved by IK and interpolated in Cartesian space; the *jaw yaw* is
+set directly through `wrist_roll`, which turns the jaws and moves nothing else. Every
+square piece can be taken or put down at four equivalent yaws, and the expert uses the
+one the wrist can reach with the least travel.
 
 The expert reads privileged state (exact block poses). That is fine, and normal for a
 demonstrator: the *policy* trained on its output sees only images and joint angles.
@@ -45,7 +46,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .assets import PAD_TIP_BELOW_SITE
-from .kinematics import SO101Kinematics, block_grasp_yaw, yaw_axis
+from .kinematics import SO101Kinematics, yaw_axis
 from .pieces import wrap_quarter_turn
 
 
@@ -102,7 +103,7 @@ class ExpertConfig:
     # below the commanded height during lateral travel and sweeps the gripper through
     # blocks it is supposed to be flying over.
     max_cart_speed: float = 0.22  # m/s of tool travel
-    max_yaw_speed: float = 3.0  # rad/s of jaw-axis rotation
+    max_yaw_speed: float = 3.0  # rad/s of wrist roll (= jaw yaw rate)
     max_joint_speed: float = 2.5  # rad/s clamp on the resulting joint command
     gripper_speed: float = 2.5  # rad/s; gentle, so releasing does not flick the block
     settle_steps: int = 8
@@ -141,11 +142,11 @@ class StackingExpert:
         self._steps_on_wp = 0
         self._q_cmd: np.ndarray | None = None
         self._cart = np.zeros(3)  # interpolated Cartesian command
-        self._yaw = 0.0  # interpolated jaw-axis yaw
+        self._roll_cmd = 0.0  # interpolated wrist_roll command
+        self._roll_goal = 0.0
         # Carried block's pose in the grasp-site frame (x along the jaw axis, z up).
         self._carry_rel = np.zeros(3)
         self._carry_yaw = 0.0
-        self._grasp_yaw = 0.0
         self._open_centre = 0.0
         self._back_off = 0.0
         self._finished = False
@@ -174,22 +175,51 @@ class StackingExpert:
         return max(self.block_height / 2.0, PAD_TIP_BELOW_SITE + self.cfg.tip_clearance)
 
     def _site_yaw(self, q: np.ndarray) -> float:
-        _, rot = self.ik.forward(np.asarray(q, float)[:5])
-        return float(np.arctan2(rot[1, 0], rot[0, 0]))
+        return self.ik.yaw_of(np.asarray(q, float)[:5])
+
+    def _choose_yaw(self, options: list[tuple[float, np.ndarray]]) -> tuple[float, np.ndarray]:
+        """Of equivalent (jaw yaw, site position) options, the one the wrist reaches best.
+
+        A square piece can be picked up, or put down, at four yaws 90 deg apart. Which of
+        them the wrist can turn to depends on where on the table the pose is --
+        `wrist_roll` spans ~320 deg, not a full turn -- so the choice is made against the
+        joint limits, preferring the least wrist travel from where the arm is now.
+        Choosing by any fixed rule (nearest the radial direction, least rotation in the
+        world) instead sends the arm, at some positions, toward a yaw only reachable the
+        other way round: the wrist pins against its limit and the jaws arrive far off.
+        """
+        q_ref = self._q_cmd[:5]
+        best = None
+        for yaw, pos in options:
+            q = self.ik.solve(pos, q_init=q_ref).qpos  # position + fingers down; roll is free
+            roll = self.ik.roll_for_yaw(q, yaw, near=q_ref[4])
+            if roll is None:
+                continue
+            cost = abs(roll - q_ref[4])
+            if best is None or cost < best[0]:
+                best = (cost, yaw, pos)
+        if best is None:  # nothing inside the roll range (not seen in practice)
+            return options[0]
+        return best[1], best[2]
+
+    def _choose_pick(self, state: WorldState, bi: int) -> tuple[float, np.ndarray]:
+        """Grasp yaw and site for block `bi`, from its current pose."""
+        src = np.asarray(state.block_pos[bi], float)
+        options = []
+        for k in range(4):
+            yaw = float(state.block_yaw[bi]) + k * np.pi / 2
+            # Only the moving jaw moves, so the opening's centre is not on the site; drive
+            # the site so that the *opening* is centred on the block.
+            site = np.array([src[0], src[1], self.grasp_height]) - self._open_centre * yaw_axis(yaw)
+            options.append((yaw, site))
+        return self._choose_yaw(options)
 
     def _place_pose(self, state: WorldState, site_yaw_now: float) -> tuple[float, np.ndarray]:
         """Site yaw and position that put the carried block into its slot.
 
         The slot is directly above the supporting block's *current* pose. With
-        `align_yaw`, the wrist turns so the carried block's footprint matches the one
-        below. A square has four equivalent yaws; the one needing the least wrist
-        rotation is preferred, but only if the arm can actually reach it.
-
-        That reachability check matters. `wrist_roll` stops at about +-160 deg, and
-        which of the four yaws is inside that window depends on where on the table the
-        slot is. Picking by least rotation alone sent the arm to a yaw 8 deg past the
-        joint limit; the IK clamped silently, and the brick went down 18 deg off,
-        sitting on the studs instead of over them.
+        `align_yaw` (interlocking pieces) the carried piece is turned square to the one
+        below; a cube may go down at any of its four yaws.
         """
         below = self._order[self._level - 1]
         support = np.asarray(state.block_pos[below], float)
@@ -198,29 +228,8 @@ class StackingExpert:
         def site_for(yaw: float) -> np.ndarray:
             return dest - _rot_z(yaw, self._carry_rel) + np.array([0.0, 0.0, self.cfg.place_gap])
 
-        if not self.align_yaw:
-            return site_yaw_now, site_for(site_yaw_now)
-
-        want = float(state.block_yaw[below]) - self._carry_yaw
-        base = site_yaw_now + wrap_quarter_turn(want - site_yaw_now)
-        candidates = sorted(
-            (base + k * np.pi / 2 for k in (-2, -1, 0, 1)), key=lambda a: abs(a - site_yaw_now)
-        )
-        for yaw in candidates:
-            if self._reachable(site_for(yaw), yaw):
-                return yaw, site_for(yaw)
-        return candidates[0], site_for(candidates[0])  # nothing reachable: least rotation
-
-    def _reachable(
-        self, site: np.ndarray, yaw: float, tol_pos: float = 0.0015, tol_yaw: float = 0.03
-    ) -> bool:
-        """Whether the arm can put the grasp site at `site` with the jaws at `yaw`."""
-        res = self.ik.solve(site, jaw_axis=yaw_axis(yaw))
-        if res.pos_err > tol_pos:
-            return False
-        _, rot = self.ik.forward(res.qpos)
-        got = float(np.arctan2(rot[1, 0], rot[0, 0]))
-        return abs(float(np.arctan2(np.sin(got - yaw), np.cos(got - yaw)))) < tol_yaw
+        base = float(state.block_yaw[below]) - self._carry_yaw if self.align_yaw else site_yaw_now
+        return self._choose_yaw([(base + k * np.pi / 2, site_for(base + k * np.pi / 2)) for k in range(4)])
 
     def plan_block(self, state: WorldState) -> list[Waypoint]:
         """Waypoints for picking `self._order[self._level]` and placing it on the stack.
@@ -231,11 +240,6 @@ class StackingExpert:
         cfg = self.cfg
         half = self.block_height / 2.0
         bi = self._order[self._level]
-        src = np.asarray(state.block_pos[bi], float)
-
-        radial = float(np.arctan2(src[1], src[0]))
-        grasp_yaw = block_grasp_yaw(float(state.block_yaw[bi]), prefer=radial)
-        axis = yaw_axis(grasp_yaw)
 
         grasp_z = self.grasp_height
         hold_gap = self.block_width - 2 * cfg.grasp_inset
@@ -251,14 +255,10 @@ class StackingExpert:
         # where the moving pad first touches it (the gap that decides whether it grips).
         depth = max(grasp_z - self.block_height, 0.0)
         ik = self.ik
+        _, self._open_centre = ik.jaw_opening(ik.gripper_angle_for_gap(open_gap, depth), depth)
 
-        # Where to drive the *site* so the block ends up centred between the pads. Only
-        # the moving jaw moves, so the opening's centre is not on the site, and it moves
-        # with the gap; ignoring this puts the block inside the fixed pad on approach.
-        _, open_centre = ik.jaw_opening(ik.gripper_angle_for_gap(open_gap, depth), depth)
-        self._open_centre = open_centre
-        self._grasp_yaw = grasp_yaw
-        src_site = np.array([src[0], src[1], grasp_z]) - open_centre * axis
+        grasp_yaw, src_site = self._choose_pick(state, bi)
+        axis = yaw_axis(grasp_yaw)
 
         # Provisional carry pose from geometry: the block ends up pressed against the
         # fixed pad, so its centre sits half a block width from that pad's face.
@@ -358,18 +358,14 @@ class StackingExpert:
         """Re-aim the descent at where the block is *now*, just before going down.
 
         The pick was planned from the block's pose at the start of this block's
-        sequence. Anything that nudges it before the jaws arrive -- the arm unfolding
-        from its start pose over a block that spawned beneath it, say -- turns an exact
-        plan into one that is a few mm and ~10 deg off. For a 32 mm brick that is
-        enough for a pad to come down on top of the studs instead of beside the wall.
-        Re-reading from directly above the block costs nothing and removes the failure.
+        sequence. Anything that nudges it before the jaws arrive turns an exact plan into
+        one that is a few mm and ~10 deg off -- for a 32 mm brick, enough for a pad to
+        come down on top of the studs instead of beside the wall. Re-reading from
+        directly above the block costs nothing and removes the failure.
         """
         bi = self._order[self._level]
-        src = np.asarray(state.block_pos[bi], float)
-        grasp_yaw = block_grasp_yaw(float(state.block_yaw[bi]), prefer=self._grasp_yaw)
+        grasp_yaw, src_site = self._choose_pick(state, bi)
         axis = yaw_axis(grasp_yaw)
-        src_site = np.array([src[0], src[1], self.grasp_height]) - self._open_centre * axis
-        self._grasp_yaw = grasp_yaw
         self._carry_yaw = wrap_quarter_turn(float(state.block_yaw[bi]) - grasp_yaw)
 
         here = self._wps[self._idx]
@@ -389,6 +385,7 @@ class StackingExpert:
         )
         self._wps.insert(self._idx + 1, realign)
 
+    # -- execution ---------------------------------------------------------
     @property
     def done(self) -> bool:
         return self._finished
@@ -398,6 +395,14 @@ class StackingExpert:
         if self._finished:
             return "done"
         return self._wps[self._idx].label if self._wps else "planning"
+
+    def _plan_roll(self, wp: Waypoint) -> float:
+        """The wrist_roll that gives `wp` its jaw yaw at `wp`'s position."""
+        if wp.jaw_axis is None or wp.pos is None:
+            return self._roll_cmd
+        yaw = float(np.arctan2(wp.jaw_axis[1], wp.jaw_axis[0]))
+        q = self.ik.solve(wp.pos, q_init=self._q_cmd[:5]).qpos
+        return self.ik.roll_for_yaw(q, yaw, near=self._roll_cmd, clamp=True)
 
     def act(self, state: WorldState, control_dt: float) -> np.ndarray:
         """Return the next 6-vector joint-position command.
@@ -409,12 +414,10 @@ class StackingExpert:
         cfg = self.cfg
         q_now = np.asarray(state.q, float)
         if self._q_cmd is None:
+            # Seed the interpolators from the arm's *actual* pose.
             self._q_cmd = q_now.copy()
-            # Seed the interpolator from the arm's *actual* pose, yaw included. Starting
-            # the yaw at zero instead makes the first command ask for a wrist rotation
-            # the arm is not at, so the very first move carries an avoidable jerk.
             self._cart = np.asarray(state.site_pos, float).copy()
-            self._yaw = self._site_yaw(q_now)
+            self._roll_cmd = float(q_now[4])
         if self._finished:
             return self._q_cmd.copy()
 
@@ -434,14 +437,21 @@ class StackingExpert:
         else:
             self._cart = goal.copy()
 
-        goal_yaw = self._yaw if wp.jaw_axis is None else float(np.arctan2(wp.jaw_axis[1], wp.jaw_axis[0]))
-        dyaw = float(np.arctan2(np.sin(goal_yaw - self._yaw), np.cos(goal_yaw - self._yaw)))
-        self._yaw += float(np.clip(dyaw, -cfg.max_yaw_speed * control_dt, cfg.max_yaw_speed * control_dt))
+        # --- jaw yaw: set through wrist_roll, interpolated in joint space ------
+        if self._steps_on_wp == 0:
+            self._roll_goal = self._plan_roll(wp)
+        droll = self._roll_goal - self._roll_cmd
+        self._roll_cmd += float(
+            np.clip(droll, -cfg.max_yaw_speed * control_dt, cfg.max_yaw_speed * control_dt)
+        )
 
-        # --- IK on the interpolated pose, seeded from the last command -------
-        res = self.ik.solve(self._cart, jaw_axis=yaw_axis(self._yaw), q_init=self._q_cmd[:5])
+        # --- IK for position + fingers down, seeded from the last command -----
+        # wrist_roll has no effect on either, so the solver leaves it alone and it is
+        # set directly; position tracking can never get stuck behind the roll limit.
+        target = self.ik.solve(self._cart, q_init=self._q_cmd[:5]).qpos.copy()
+        target[4] = self._roll_cmd
         arm_step = cfg.max_joint_speed * control_dt
-        self._q_cmd[:5] += np.clip(res.qpos - self._q_cmd[:5], -arm_step, arm_step)
+        self._q_cmd[:5] += np.clip(target - self._q_cmd[:5], -arm_step, arm_step)
 
         if wp.gripper_gap is not None:
             g_target = self.ik.gripper_angle_for_gap(wp.gripper_gap, wp.grip_depth)
@@ -453,7 +463,7 @@ class StackingExpert:
 
         # --- advance ---------------------------------------------------------
         self._steps_on_wp += 1
-        at_goal = dist <= max_step and abs(dyaw) < 1e-3 and grip_reached
+        at_goal = dist <= max_step and abs(droll) < 1e-3 and grip_reached
         tracking = np.max(np.abs(self._q_cmd[:5] - q_now[:5])) < wp.tol
         if (at_goal and tracking) or self._steps_on_wp > cfg.stall_timeout:
             self._hold += 1

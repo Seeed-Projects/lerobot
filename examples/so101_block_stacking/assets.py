@@ -39,6 +39,7 @@ are applied on top of it (see `patch_arm_mjcf`):
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
@@ -149,11 +150,31 @@ def jaw_center_offset(gap_m: float) -> float:
     return 0.5 * (gap_m - GAP_AT_NEUTRAL_M)
 
 
+def write_if_changed(dst: Path, text: str) -> None:
+    """Atomically replace `dst` with `text`, unless it already holds exactly that.
+
+    Several processes build these files at once -- every worker of an AsyncVectorEnv,
+    parallel eval jobs -- and each loads what the others write. A plain overwrite lets
+    one of them read a half-written model. Writing to a private temp file and renaming
+    it over the target is atomic: readers see the old file or the new one, never a torn
+    one.
+    """
+    try:
+        if dst.read_text() == text:
+            return
+    except FileNotFoundError:
+        pass
+    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+    tmp.write_text(text)
+    os.replace(tmp, dst)
+
+
 def _download(name: str, dest: Path) -> None:
     if dest.exists():
         return
     url = f"{_RAW_BASE}/{name}"
-    tmp = dest.with_suffix(dest.suffix + ".part")
+    # Per-process temp name: two processes fetching the same file must not share one.
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.part")
     with urlopen(url, timeout=60) as resp, tmp.open("wb") as fh:  # noqa: S310 - pinned https URL
         shutil.copyfileobj(resp, fh)
     tmp.replace(dest)
@@ -253,7 +274,7 @@ def patch_arm_mjcf(src: Path, dst: Path) -> Path:
     )
 
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tree.write(dst, encoding="unicode")
+    write_if_changed(dst, ET.tostring(root, encoding="unicode"))
     return dst
 
 

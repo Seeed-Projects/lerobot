@@ -38,6 +38,7 @@ Parts from the LDraw library are CC BY 4.0.
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 from pathlib import Path
 from urllib.error import HTTPError
@@ -45,7 +46,7 @@ from urllib.request import Request, urlopen
 
 import numpy as np
 
-from .assets import CACHE_DIR
+from .assets import CACHE_DIR, write_if_changed
 
 logger = logging.getLogger(__name__)
 
@@ -72,9 +73,11 @@ def _fetch(name: str) -> Path:
     for folder in ("parts", "p"):
         # The library rejects urllib's default User-Agent with a 403.
         req = Request(f"{LIBRARY}/{folder}/{rel}", headers={"User-Agent": "lerobot-so101-sim/1.0"})
+        tmp = dst.with_name(f".{dst.name}.{os.getpid()}.part")
         try:
-            with urlopen(req, timeout=30) as resp, dst.open("wb") as fh:  # noqa: S310 - fixed https host
+            with urlopen(req, timeout=30) as resp, tmp.open("wb") as fh:  # noqa: S310 - fixed https host
                 shutil.copyfileobj(resp, fh)
+            os.replace(tmp, dst)  # atomic: a concurrent reader never sees half a file
             return dst
         except HTTPError as exc:
             if exc.code != 404:
@@ -180,10 +183,10 @@ def write_obj(part: str, dst: Path) -> Path:
     if signed_volume(verts, faces) < 0:  # safety net; BFC handling should make this rare
         faces = faces[:, ::-1]
     dst.parent.mkdir(parents=True, exist_ok=True)
-    with dst.open("w") as fh:
-        fh.write(f"# LDraw part {part}, converted for MuJoCo. Source: {LIBRARY} (CC BY 4.0)\n")
-        fh.writelines(f"v {x:.7f} {y:.7f} {z:.7f}\n" for x, y, z in verts)
-        fh.writelines(f"f {a + 1} {b + 1} {c + 1}\n" for a, b, c in faces)
+    lines = [f"# LDraw part {part}, converted for MuJoCo. Source: {LIBRARY} (CC BY 4.0)\n"]
+    lines += [f"v {x:.7f} {y:.7f} {z:.7f}\n" for x, y, z in verts]
+    lines += [f"f {a + 1} {b + 1} {c + 1}\n" for a, b, c in faces]
+    write_if_changed(dst, "".join(lines))
     return dst
 
 

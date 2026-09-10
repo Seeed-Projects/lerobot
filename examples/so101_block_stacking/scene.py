@@ -24,7 +24,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .assets import MAX_GRASPABLE_M, ensure_so101_mjcf
+from .assets import MAX_GRASPABLE_M, ensure_so101_mjcf, write_if_changed
 from .pieces import PIECES, PieceSpec, cube
 
 
@@ -204,6 +204,5 @@ def write_scene(cfg: SceneConfig, path: Path | None = None) -> Path:
     else:
         digest = hashlib.sha1(xml.encode(), usedforsecurity=False).hexdigest()[:12]
         dst = arm_xml.parent / f"scene_block_stacking_{digest}.xml"
-    if not dst.exists() or dst.read_text() != xml:
-        dst.write_text(xml)
+    write_if_changed(dst, xml)
     return dst
