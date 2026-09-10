@@ -70,6 +70,8 @@ class Waypoint:
     label: str = ""
     # Set on the waypoint that finishes the grasp: triggers the carry-offset measurement.
     measure_carry: bool = False
+    # Set on the waypoint above the block: re-reads the block pose before descending.
+    measure_pick: bool = False
 
 
 @dataclass
@@ -143,6 +145,8 @@ class StackingExpert:
         # Carried block's pose in the grasp-site frame (x along the jaw axis, z up).
         self._carry_rel = np.zeros(3)
         self._carry_yaw = 0.0
+        self._grasp_yaw = 0.0
+        self._open_centre = 0.0
         self._back_off = 0.0
         self._finished = False
 
@@ -178,19 +182,45 @@ class StackingExpert:
 
         The slot is directly above the supporting block's *current* pose. With
         `align_yaw`, the wrist turns so the carried block's footprint matches the one
-        below; of the four equivalent yaws of a square, the one needing the least
-        rotation from the present wrist angle is chosen.
+        below. A square has four equivalent yaws; the one needing the least wrist
+        rotation is preferred, but only if the arm can actually reach it.
+
+        That reachability check matters. `wrist_roll` stops at about +-160 deg, and
+        which of the four yaws is inside that window depends on where on the table the
+        slot is. Picking by least rotation alone sent the arm to a yaw 8 deg past the
+        joint limit; the IK clamped silently, and the brick went down 18 deg off,
+        sitting on the studs instead of over them.
         """
         below = self._order[self._level - 1]
         support = np.asarray(state.block_pos[below], float)
         dest = support + np.array([0.0, 0.0, self.block_height])
-        if self.align_yaw:
-            want = float(state.block_yaw[below]) - self._carry_yaw
-            site_yaw = site_yaw_now + wrap_quarter_turn(want - site_yaw_now)
-        else:
-            site_yaw = site_yaw_now
-        site = dest - _rot_z(site_yaw, self._carry_rel) + np.array([0.0, 0.0, self.cfg.place_gap])
-        return site_yaw, site
+
+        def site_for(yaw: float) -> np.ndarray:
+            return dest - _rot_z(yaw, self._carry_rel) + np.array([0.0, 0.0, self.cfg.place_gap])
+
+        if not self.align_yaw:
+            return site_yaw_now, site_for(site_yaw_now)
+
+        want = float(state.block_yaw[below]) - self._carry_yaw
+        base = site_yaw_now + wrap_quarter_turn(want - site_yaw_now)
+        candidates = sorted(
+            (base + k * np.pi / 2 for k in (-2, -1, 0, 1)), key=lambda a: abs(a - site_yaw_now)
+        )
+        for yaw in candidates:
+            if self._reachable(site_for(yaw), yaw):
+                return yaw, site_for(yaw)
+        return candidates[0], site_for(candidates[0])  # nothing reachable: least rotation
+
+    def _reachable(
+        self, site: np.ndarray, yaw: float, tol_pos: float = 0.0015, tol_yaw: float = 0.03
+    ) -> bool:
+        """Whether the arm can put the grasp site at `site` with the jaws at `yaw`."""
+        res = self.ik.solve(site, jaw_axis=yaw_axis(yaw))
+        if res.pos_err > tol_pos:
+            return False
+        _, rot = self.ik.forward(res.qpos)
+        got = float(np.arctan2(rot[1, 0], rot[0, 0]))
+        return abs(float(np.arctan2(np.sin(got - yaw), np.cos(got - yaw)))) < tol_yaw
 
     def plan_block(self, state: WorldState) -> list[Waypoint]:
         """Waypoints for picking `self._order[self._level]` and placing it on the stack.
@@ -226,6 +256,8 @@ class StackingExpert:
         # the moving jaw moves, so the opening's centre is not on the site, and it moves
         # with the gap; ignoring this puts the block inside the fixed pad on approach.
         _, open_centre = ik.jaw_opening(ik.gripper_angle_for_gap(open_gap, depth), depth)
+        self._open_centre = open_centre
+        self._grasp_yaw = grasp_yaw
         src_site = np.array([src[0], src[1], grasp_z]) - open_centre * axis
 
         # Provisional carry pose from geometry: the block ends up pressed against the
@@ -257,7 +289,7 @@ class StackingExpert:
         return [
             # Rise in place first, so the very first lateral move also starts high.
             at([state.site_pos[0], state.site_pos[1], travel_z], open_gap, label=f"rise[{bi}]"),
-            at([src_site[0], src_site[1], travel_z], open_gap, label=f"approach[{bi}]"),
+            at([src_site[0], src_site[1], travel_z], open_gap, measure_pick=True, label=f"approach[{bi}]"),
             at(src_site, open_gap, tol=0.004, label=f"descend[{bi}]"),
             at(src_site, hold_gap, settle=cfg.grip_steps, measure_carry=True, label=f"close[{bi}]"),
             at([src_site[0], src_site[1], travel_z], hold_gap, label=f"lift[{bi}]"),
@@ -322,7 +354,41 @@ class StackingExpert:
             elif wp.label.startswith("retreat"):
                 wp.pos = np.array([back[0], back[1], travel_z])
 
-    # -- execution ---------------------------------------------------------
+    def _apply_pick_measurement(self, state: WorldState):
+        """Re-aim the descent at where the block is *now*, just before going down.
+
+        The pick was planned from the block's pose at the start of this block's
+        sequence. Anything that nudges it before the jaws arrive -- the arm unfolding
+        from its start pose over a block that spawned beneath it, say -- turns an exact
+        plan into one that is a few mm and ~10 deg off. For a 32 mm brick that is
+        enough for a pad to come down on top of the studs instead of beside the wall.
+        Re-reading from directly above the block costs nothing and removes the failure.
+        """
+        bi = self._order[self._level]
+        src = np.asarray(state.block_pos[bi], float)
+        grasp_yaw = block_grasp_yaw(float(state.block_yaw[bi]), prefer=self._grasp_yaw)
+        axis = yaw_axis(grasp_yaw)
+        src_site = np.array([src[0], src[1], self.grasp_height]) - self._open_centre * axis
+        self._grasp_yaw = grasp_yaw
+        self._carry_yaw = wrap_quarter_turn(float(state.block_yaw[bi]) - grasp_yaw)
+
+        here = self._wps[self._idx]
+        for wp in self._wps[self._idx + 1 :]:
+            if wp.label.startswith(("descend", "close")):
+                wp.pos, wp.jaw_axis = src_site.copy(), axis
+            elif wp.label.startswith("lift"):
+                wp.pos, wp.jaw_axis = np.array([src_site[0], src_site[1], wp.pos[2]]), axis
+        # Correct at height first, so the descent itself stays vertical.
+        realign = Waypoint(
+            pos=np.array([src_site[0], src_site[1], here.pos[2]]),
+            jaw_axis=axis,
+            gripper_gap=here.gripper_gap,
+            grip_depth=here.grip_depth,
+            settle=self.cfg.settle_steps,
+            label=here.label.replace("approach", "realign"),
+        )
+        self._wps.insert(self._idx + 1, realign)
+
     @property
     def done(self) -> bool:
         return self._finished
@@ -394,6 +460,8 @@ class StackingExpert:
             if self._hold > wp.settle:
                 if wp.measure_carry:
                     self._apply_carry_measurement(state)
+                if wp.measure_pick:
+                    self._apply_pick_measurement(state)
                 self._advance()
         return self._q_cmd.copy()
 

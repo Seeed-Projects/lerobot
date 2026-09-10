@@ -40,13 +40,22 @@ from gymnasium import spaces
 
 from .assets import PAD_TIP_BELOW_SITE
 from .expert import ExpertConfig, StackingExpert, WorldState
-from .kinematics import ALL_JOINTS, SO101Kinematics
+from .kinematics import ALL_JOINTS, SO101Kinematics, yaw_axis
 from .pieces import wrap_quarter_turn
 from .scene import TASKS, SceneConfig, write_scene
 
 # 20 physics substeps at 1/600 s = 30 Hz control, matching typical LeRobot datasets.
 CONTROL_FPS = 30
 N_SUBSTEPS = 20
+
+# Start pose: fingers down, 9 cm up, over the inner edge of the spawn annulus. The
+# previous hand-picked start pose hung the open moving jaw 28 mm above the table and
+# 29 cm out -- directly over the spawn area -- and knocked any block that spawned
+# beneath it as soon as the arm moved. Solved by IK so it stays a valid top-down pose,
+# and chosen so every joint sits >= 0.11 rad inside its limits: a start pose pinned
+# against a limit reads fractionally past it (MuJoCo limits are soft).
+HOME_SITE = (0.17, 0.0, 0.09)
+HOME_GRIPPER = 0.5
 
 
 @dataclass
@@ -61,6 +70,12 @@ class TaskConfig:
     # learn from; the default adds a distance term toward the current subgoal.
     reward_mode: str = "shaped"
     terminate_on_success: bool = True
+    # The stack must stay stacked this many consecutive control steps before it counts.
+    # A block the jaws are letting go of is briefly free of both pads while it drops the
+    # last millimetre -- long enough to register as stacked -- and then comes back to rest
+    # against the fixed jaw, which does not open. Ending the episode on that one frame
+    # froze the arm mid-release and scored a sound stack as a failure.
+    success_hold_steps: int = 10
     settle_steps: int = 60  # physics steps after reset, to let blocks come to rest
 
 
@@ -85,6 +100,7 @@ class SO101StackEnv(gym.Env):
         self.model = mujoco.MjModel.from_xml_path(str(write_scene(self.scene_cfg)))
         self.data = mujoco.MjData(self.model)
         self.kinematics = SO101Kinematics(self.model)
+        self._home: np.ndarray | None = None
 
         m = self.model
         self._jnt_qpos = np.array(
@@ -112,13 +128,25 @@ class SO101StackEnv(gym.Env):
 
         self._renderers: dict[tuple[int, int], mujoco.Renderer] = {}
         self._steps = 0
+        self._success_streak = 0
         self._order: list[int] = []
 
         h, w = self.scene_cfg.image_height, self.scene_cfg.image_width
         pix = spaces.Dict(
             {cam: spaces.Box(0, 255, shape=(h, w, 3), dtype=np.uint8) for cam in self.scene_cfg.cameras}
         )
-        state = spaces.Box(self._ctrl_low, self._ctrl_high, dtype=np.float32)
+        # Joint readings are bounded by the *joint* range, not the actuator's ctrlrange
+        # (which the MJCF rounds, so it can sit a hair inside it), plus a margin: MuJoCo
+        # joint limits are soft constraints, so a joint driven to its limit reads a few
+        # microradians past it and would otherwise fall outside the observation space.
+        jnt_range = np.array(
+            [m.jnt_range[mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, n)] for n in ALL_JOINTS]
+        )
+        state = spaces.Box(
+            (jnt_range[:, 0] - 0.05).astype(np.float32),
+            (jnt_range[:, 1] + 0.05).astype(np.float32),
+            dtype=np.float32,
+        )
         env_state = spaces.Box(-np.inf, np.inf, shape=(7 * self.scene_cfg.n_blocks,), dtype=np.float32)
         if obs_type == "pixels":
             self.observation_space = spaces.Dict({"pixels": pix})
@@ -132,8 +160,11 @@ class SO101StackEnv(gym.Env):
     # -- helpers -----------------------------------------------------------
     @property
     def home_qpos(self) -> np.ndarray:
-        """Retracted, jaws-open pose. Reachable and clear of the table."""
-        return np.array([0.0, -0.6, 1.0, 0.6, 0.0, 0.5])
+        """Start pose: jaws open, pointing down, well clear of every block (see HOME_SITE)."""
+        if self._home is None:
+            res = self.kinematics.solve(HOME_SITE, jaw_axis=yaw_axis(0.0))
+            self._home = np.append(res.qpos, HOME_GRIPPER)
+        return self._home.copy()
 
     def _renderer(self, w: int, h: int) -> mujoco.Renderer:
         key = (w, h)
@@ -198,6 +229,7 @@ class SO101StackEnv(gym.Env):
         else:
             self._order = [int(i) for i in np.argsort(np.linalg.norm(pos[:, :2], axis=1))]
         self._steps = 0
+        self._success_streak = 0
         return self._observation(), self._info()
 
     def step(self, action):
@@ -207,11 +239,13 @@ class SO101StackEnv(gym.Env):
             mujoco.mj_step(self.model, self.data)
         self._steps += 1
 
-        n_stacked, success = self._stack_progress()
+        n_stacked, stacked = self._stack_progress()
+        self._success_streak = self._success_streak + 1 if stacked else 0
+        success = self._success_streak >= self.task_cfg.success_hold_steps
         reward = self._reward(n_stacked)
         terminated = bool(success and self.task_cfg.terminate_on_success)
         truncated = self._steps >= self.task_cfg.max_steps
-        return self._observation(), reward, terminated, truncated, self._info()
+        return self._observation(), reward, terminated, truncated, self._info(n_stacked, success)
 
     def render(self):
         cam = self.task_cfg.render_camera
@@ -336,8 +370,9 @@ class SO101StackEnv(gym.Env):
             mujoco.mj_step(self.model, self.data)
         return self._stack_progress()
 
-    def _info(self) -> dict[str, Any]:
-        n_stacked, success = self._stack_progress()
+    def _info(self, n_stacked: int | None = None, success: bool | None = None) -> dict[str, Any]:
+        if n_stacked is None:
+            n_stacked, success = self._stack_progress()
         return {
             "n_stacked": n_stacked,
             "is_success": success,

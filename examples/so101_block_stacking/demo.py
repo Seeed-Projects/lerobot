@@ -57,11 +57,37 @@ def closeup_camera(env: SO101StackEnv) -> mujoco.MjvCamera:
     toward_robot = np.degrees(np.arctan2(-base[1], -base[0]))
     cam = mujoco.MjvCamera()
     cam.type = mujoco.mjtCamera.mjCAMERA_FREE
-    cam.lookat[:] = [base[0], base[1], base[2] + 0.03]
-    cam.distance = 0.36
+    cam.lookat[:] = [base[0], base[1], base[2] + 0.025]
+    cam.distance = 0.44
     cam.azimuth = toward_robot + 180.0 + 40.0
-    cam.elevation = -22.0
+    cam.elevation = -24.0
     return cam
+
+
+# Arm folded up and back: the gripper ends ~18 cm above the table and within ~15 cm of
+# the base, clear of every spawn position (found by a forward-kinematics search, and kept
+# a little inside the joint limits). `shoulder_pan` and `wrist_roll` stay where they are,
+# so parking is a pure fold.
+PARK_QPOS = np.array([0.0, -1.60, 0.35, 1.55, 0.0, 0.3])
+PARK_STEPS = 40
+
+
+def park(env: SO101StackEnv, grab=None) -> list[np.ndarray]:
+    """Fold the arm away from a finished stack, filming it if `grab` is given.
+
+    Without this the last frames show the gripper still hovering over the stack and
+    hiding it, and the final verdict is taken with a jaw a millimetre from the top block.
+    """
+    start = env.data.ctrl.copy()
+    goal = PARK_QPOS.copy()
+    goal[[0, 4]] = start[[0, 4]]
+    frames = []
+    for i in range(1, PARK_STEPS + 1):
+        s = 0.5 - 0.5 * np.cos(np.pi * i / PARK_STEPS)  # ease in and out
+        env.step(start + s * (goal - start))
+        if grab is not None:
+            frames.append(grab())
+    return frames
 
 
 def rollout(env: SO101StackEnv, seed: int, collect_frames: str | None = None, verbose: bool = True):
@@ -86,9 +112,14 @@ def rollout(env: SO101StackEnv, seed: int, collect_frames: str | None = None, ve
         _obs, _reward, terminated, truncated, info = env.step(action)
         if collect_frames:
             frames.append(grab())
-        if expert.done or terminated or truncated:
+        # Deliberately not stopping at `terminated`: the env declares success once the
+        # stack has held for a moment, which is before the arm has finished backing away.
+        # For watching (and for a fair final verdict) let the expert complete its motion.
+        del terminated
+        if expert.done or truncated:
             break
 
+    frames += park(env, grab if collect_frames else None)
     # Let the tower settle so the verdict reflects a stack that actually stands.
     n_stacked, success = env.settle_and_score()
     if collect_frames:
