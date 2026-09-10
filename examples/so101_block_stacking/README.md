@@ -17,12 +17,14 @@ an imitation policy without touching hardware.
 
 **Measured expert success rate** (`demo.py`, random layouts, no cherry-picking):
 
-| task                   | pieces           | episodes | success | mean episode |
-| ---------------------- | ---------------- | -------- | ------- | ------------ |
-| `duplo_yellow_on_blue` | 2 Duplo, studded | 100      | 100/100 | 6.6 s        |
-| `duplo_yellow_on_blue` | 2 Duplo, solid   | 30       | 30/30   | 6.8 s        |
-| `cubes`                | 3 x 20 mm        | 60       | 60/60   | 13.4 s       |
-| `cubes`                | 4 x 20 mm        | 20       | 20/20   | 20.4 s       |
+| task                   | pieces           | seeds             | success | mean episode |
+| ---------------------- | ---------------- | ----------------- | ------- | ------------ |
+| `duplo_yellow_on_blue` | 2 Duplo, studded | 0–399             | 400/400 | 6.7 s        |
+| `duplo_yellow_on_blue` | 2 Duplo, solid   | 0–29              | 30/30   | 6.8 s        |
+| `cubes`                | 3 x 20 mm        | 0–59, 1000–1199, 2000–2199 | 460/460 | 13.4 s |
+| `cubes`                | 4 x 20 mm        | 0–39              | 40/40   | 20.3 s       |
+
+Seeds 0–99 were used while developing; the rest are held out.
 
 Every Duplo success is fully seated: the yellow brick ends 0.2–0.5 mm off centre (inside
 the stud clearance), at exactly one body height up, and within 0.1° of the blue one. An

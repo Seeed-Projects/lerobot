@@ -412,3 +412,43 @@ def test_dataset_features_match_the_scene():
         key = f"observation.images.{cam}"
         assert features[key]["dtype"] == "video"
         assert features[key]["shape"] == (scene.image_height, scene.image_width, 3)
+
+
+def test_wrist_roll_only_turns_the_jaws(scene_model):
+    """With the fingers down, wrist_roll moves neither the site nor the approach axis.
+
+    The expert relies on this to set the jaw yaw directly instead of asking the IK for
+    it (which pins against the roll limit when the turn goes the wrong way round).
+    """
+    from examples.so101_block_stacking.kinematics import SO101Kinematics, yaw_axis
+
+    ik = SO101Kinematics(scene_model)
+    for x, y, yaw in ((0.18, 0.05, 0.3), (0.22, -0.10, -1.2), (0.24, 0.12, 2.0)):
+        q = ik.solve([x, y, 0.03], jaw_axis=yaw_axis(yaw)).qpos
+        p0, r0 = ik.forward(q)
+        q2 = q.copy()
+        q2[4] = np.clip(q[4] + 0.5, *ik.limits[4])
+        p1, r1 = ik.forward(q2)
+        assert np.linalg.norm(p1 - p0) < 1e-9
+        assert np.linalg.norm(r1[:, 2] - r0[:, 2]) < 1e-9
+        turned = np.arctan2(np.sin(ik.yaw_of(q2) - ik.yaw_of(q)), np.cos(ik.yaw_of(q2) - ik.yaw_of(q)))
+        assert turned == pytest.approx(ik.roll_sign * (q2[4] - q[4]), abs=1e-6)
+
+
+@pytest.mark.parametrize("seed", [1035, 1192])
+def test_expert_on_seeds_that_needed_the_wrist_the_other_way(seed):
+    """Seeds where the least-rotation turn ran wrist_roll into its limit."""
+    from examples.so101_block_stacking.env import CONTROL_FPS, SO101StackEnv
+
+    env = SO101StackEnv(obs_type="state")
+    try:
+        env.reset(seed=seed)
+        expert = env.make_expert()
+        for _ in range(env.task_cfg.max_steps):
+            env.step(expert.act(env.world_state(), 1.0 / CONTROL_FPS))
+            if expert.done:
+                break
+        n_stacked, success = env.settle_and_score()
+        assert success, f"seed {seed}: stacked {n_stacked}/{env.scene_cfg.n_blocks}"
+    finally:
+        env.close()
