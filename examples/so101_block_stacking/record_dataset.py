@@ -19,6 +19,10 @@
     MUJOCO_GL=egl python -m examples.so101_block_stacking.record_dataset \
         --repo-id ${HF_USER}/so101_stack_sim --episodes 50
 
+    # the Duplo task: yellow 2x2 brick onto the blue one
+    MUJOCO_GL=egl python -m examples.so101_block_stacking.record_dataset \
+        --task duplo_yellow_on_blue --repo-id ${HF_USER}/so101_duplo_sim --episodes 50
+
 Then train on it exactly like a teleoperated dataset:
 
     lerobot-train --policy.type=act --dataset.repo_id=${HF_USER}/so101_stack_sim \
@@ -37,6 +41,7 @@ from __future__ import annotations
 import argparse
 import logging
 import shutil
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -45,11 +50,9 @@ from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
 from .env import CONTROL_FPS, SO101StackEnv, TaskConfig
 from .kinematics import ALL_JOINTS
-from .scene import SceneConfig
+from .scene import TASKS, SceneConfig
 
 logger = logging.getLogger(__name__)
-
-TASK_DESCRIPTION = "Stack the blocks into a single tower."
 
 
 def build_features(scene: SceneConfig) -> dict:
@@ -90,7 +93,7 @@ def record_episode(env: SO101StackEnv, seed: int) -> tuple[list[dict], bool, int
         frame = {
             "observation.state": obs["agent_pos"].astype(np.float32),
             "action": action.astype(np.float32),
-            "task": TASK_DESCRIPTION,
+            "task": env.scene_cfg.task_description,
         }
         for cam, img in obs["pixels"].items():
             frame[f"observation.images.{cam}"] = img
@@ -109,7 +112,8 @@ def main(argv=None) -> int:
     ap.add_argument("--repo-id", required=True, help="e.g. ${HF_USER}/so101_stack_sim")
     ap.add_argument("--episodes", type=int, default=50)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--blocks", type=int, default=3)
+    ap.add_argument("--task", default="cubes", choices=sorted(TASKS), help="named task preset")
+    ap.add_argument("--blocks", type=int, default=None, help="cubes task: number of cubes")
     ap.add_argument("--root", type=Path, default=None, help="local dataset dir (default: HF cache)")
     ap.add_argument("--cameras", nargs="+", default=["front", "wrist"])
     ap.add_argument("--image-width", type=int, default=320)
@@ -121,12 +125,15 @@ def main(argv=None) -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
-    scene = SceneConfig(
-        n_blocks=args.blocks,
-        cameras=tuple(args.cameras),
-        image_width=args.image_width,
-        image_height=args.image_height,
-    )
+    overrides = {
+        "cameras": tuple(args.cameras),
+        "image_width": args.image_width,
+        "image_height": args.image_height,
+    }
+    if args.blocks is not None:
+        overrides["n_blocks"] = args.blocks
+    scene = replace(TASKS[args.task], **overrides)
+    logger.info("task %r: %s", args.task, scene.task_description)
     env = SO101StackEnv(scene=scene, task=TaskConfig(), obs_type="pixels_agent_pos")
 
     root = Path(args.root) if args.root else None

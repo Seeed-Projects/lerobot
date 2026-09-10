@@ -1,24 +1,32 @@
 # SO-101 Block Stacking (MuJoCo)
 
-A simulated SO-101 arm that picks up cubes and stacks them into a tower. It runs
-headless, needs no GPU, and exposes a Gymnasium environment that plugs into
-`lerobot-train` / `lerobot-eval` through [EnvHub](https://huggingface.co/docs/lerobot/envhub).
+A simulated SO-101 arm that picks up pieces and stacks them. It runs headless, needs no
+GPU, and exposes a Gymnasium environment that plugs into `lerobot-train` /
+`lerobot-eval` through [EnvHub](https://huggingface.co/docs/lerobot/envhub).
 
-A scripted expert solves the task, so you can generate demonstrations immediately and
-train an imitation policy without touching hardware.
+Two kinds of piece:
 
-**Measured expert success rate** (`demo.py`, random block layouts, no cherry-picking):
+- **Duplo 2x2 brick** — the real part, LDraw 3437
+  ([library.ldraw.org/parts/6083](https://library.ldraw.org/parts/6083)), with a hollow
+  underside and studs. Task `duplo_yellow_on_blue` puts a yellow brick *onto* a blue
+  one: the cavity has to drop over the studs, and a seated brick is locked in place.
+- **Cubes** — plain blocks stacked into a tower, 2–4 high. Task `cubes`.
 
-| blocks | cube edge | episodes | success | mean episode |
-| ------ | --------- | -------- | ------- | ------------ |
-| 2      | 20 mm     | 40       | 40/40   | 5.3 s        |
-| 3      | 20 mm     | 300      | 300/300 | 11.9 s       |
-| 4      | 20 mm     | 60       | 60/60   | 18.5 s       |
-| 3      | 25 mm     | 40       | 40/40   | 12.1 s       |
-| 3      | 30 mm     | 40       | 38/40   | 12.7 s       |
+A scripted expert solves both, so you can generate demonstrations immediately and train
+an imitation policy without touching hardware.
 
-An episode runs in about 0.2 s of wall time, so a 50-episode dataset takes well under a
-minute.
+**Measured expert success rate** (`demo.py`, random layouts, no cherry-picking):
+
+| task                   | pieces           | episodes | success | mean episode |
+| ---------------------- | ---------------- | -------- | ------- | ------------ |
+| `duplo_yellow_on_blue` | 2 Duplo, studded | 100      | 100/100 | 6.6 s        |
+| `duplo_yellow_on_blue` | 2 Duplo, solid   | 30       | 30/30   | 6.8 s        |
+| `cubes`                | 3 x 20 mm        | 60       | 60/60   | 13.4 s       |
+| `cubes`                | 4 x 20 mm        | 20       | 20/20   | 20.4 s       |
+
+Every Duplo success is fully seated: the yellow brick ends 0.2–0.5 mm off centre (inside
+the stud clearance), at exactly one body height up, and within 0.1° of the blue one. An
+episode runs in about 0.15 s of wall time.
 
 ## Install
 
@@ -28,34 +36,37 @@ Only MuJoCo is needed on top of a normal LeRobot checkout:
 uv pip install "mujoco>=3.2"
 ```
 
-The SO-101 description (MJCF + ~16 MB of meshes) is **not** vendored here. It is fetched
+Nothing large is vendored. The SO-101 description (MJCF + ~16 MB of meshes) is fetched
 once from [`TheRobotStudio/SO-ARM100`](https://github.com/TheRobotStudio/SO-ARM100),
-pinned to a commit, and cached under `$HF_LEROBOT_HOME/robot-mjcf/` — the same approach
-`examples/isaac_teleop_to_so101` takes for the URDF.
+pinned to a commit; the Duplo brick is resolved from the official LDraw library. Both are
+cached under `$HF_LEROBOT_HOME/`.
 
 ## Try it
 
 ```bash
-MUJOCO_GL=egl python -m examples.so101_block_stacking.demo --episodes 5 --quiet
+MUJOCO_GL=egl python -m examples.so101_block_stacking.demo --task duplo_yellow_on_blue --camera closeup --video duplo.mp4
 ```
 
 ```bash
-MUJOCO_GL=egl python -m examples.so101_block_stacking.demo --video stack.mp4 --camera side
+MUJOCO_GL=egl python -m examples.so101_block_stacking.demo --task duplo_yellow_on_blue --episodes 25 --quiet
 ```
 
 ```bash
-python -m examples.so101_block_stacking.demo --viewer
+python -m examples.so101_block_stacking.demo --task duplo_yellow_on_blue --viewer
 ```
 
-Drop `MUJOCO_GL=egl` if you have a display; keep it for headless machines. `--viewer`
-opens the interactive MuJoCo viewer and needs a display.
+Drop `MUJOCO_GL=egl` if you have a display; keep it for headless machines. `--camera`
+takes `closeup` (a free camera framed on the stack, for watching), or one of the fixed
+observation cameras `front`, `side`, `top`, `wrist`. Use `--task cubes` for the cube
+tower (`--blocks`, `--block-size` apply there).
 
 ## Use it as an environment
 
 ```python
 from examples.so101_block_stacking.env import SO101StackEnv
+from examples.so101_block_stacking.scene import TASKS
 
-env = SO101StackEnv()  # obs: {"pixels": {...}, "agent_pos": (6,)}
+env = SO101StackEnv(scene=TASKS["duplo_yellow_on_blue"])  # obs: {"pixels": {...}, "agent_pos": (6,)}
 obs, info = env.reset(seed=0)
 obs, reward, terminated, truncated, info = env.step(action)  # action: 6 joint targets, radians
 ```
@@ -71,134 +82,159 @@ obs, reward, terminated, truncated, info = env.step(action)  # action: 6 joint t
   SO-101's wrist-camera mount. Default observation cameras are `front` and `wrist`.
 - **Reward** — `n_stacked` normalised to `[0, 1]`, plus optional shaping toward the
   current subgoal (`reward_mode="sparse"` turns shaping off). Success requires every
-  block in its slot, **released by the gripper**, and at rest.
+  piece in its slot, **released by the gripper**, at rest, and — for Duplo — square to
+  the one below and seated, held for 10 consecutive control steps.
 
 For `lerobot-train` / `lerobot-eval`, publish this directory as an EnvHub package; the
-entry point `make_env(n_envs, use_async_envs, cfg)` is in `env.py`.
+entry point `make_env(n_envs, use_async_envs, cfg)` is in `env.py` and accepts
+`{"task": "duplo_yellow_on_blue"}`.
 
 ## Generate demonstrations and train
 
 ```bash
-MUJOCO_GL=egl python -m examples.so101_block_stacking.record_dataset --repo-id ${HF_USER}/so101_stack_sim --episodes 50
+MUJOCO_GL=egl python -m examples.so101_block_stacking.record_dataset --task duplo_yellow_on_blue --repo-id ${HF_USER}/so101_duplo_sim --episodes 50
 ```
 
 ```bash
-lerobot-train --policy.type=act --dataset.repo_id=${HF_USER}/so101_stack_sim --policy.repo_id=${HF_USER}/act_so101_stack --policy.push_to_hub=false --steps=100000 --batch_size=8
+lerobot-train --policy.type=act --dataset.repo_id=${HF_USER}/so101_duplo_sim --policy.repo_id=${HF_USER}/act_so101_duplo --policy.push_to_hub=false --steps=100000 --batch_size=8
 ```
 
-Only successful episodes are kept (`--keep-failures` overrides). Feature names and
-shapes match a hardware recording, so the same training command works on either.
+Only successful episodes are kept (`--keep-failures` overrides). Each frame stores the
+task's instruction ("Put the yellow Duplo brick on top of the blue Duplo brick."), and
+feature names and shapes match a hardware recording, so the same training command works
+on either. `--policy.push_to_hub` defaults to **true**, so it is set to false above; drop
+that flag once you actually want the trained checkpoint uploaded.
 
-`--policy.push_to_hub` defaults to **true**, so it is set to false above; drop that flag
-once you actually want the trained checkpoint uploaded.
+## The Duplo brick
+
+`pieces.py` builds the brick from the dimensions in the LDraw part file (1 LDU = 0.4 mm):
+a 32 x 32 x 19.2 mm body with 1.6 mm walls, four studs 9.6 mm across and 4.4 mm tall, and
+eight ribs inside the walls that locate the studs of the brick below.
+
+What you *see* is the real part: `ldraw.py` resolves 3437 and every subpart and primitive
+it references into a triangle mesh, following LDraw's winding rules. What *collides* is
+built from primitives — a top plate, four walls, the ribs and the studs — because MuJoCo
+collides a mesh as its convex hull, which would fill the hollow underside and turn the
+brick back into a solid block. With the real shape, a brick dropped square-on seats at
+exactly one body height; rotated 45° it rests on top of the studs instead, and is not
+counted as stacked.
+
+One deliberate deviation: the real brick grips through an interference fit on its centre
+tube, which rigid-body contact cannot reproduce. The simulated one locates the studs with
+slightly deeper ribs (0.4 mm clearance) and draws the tube without colliding with it. It
+seats and locks, but it does not clutch — a seated brick lifts off freely.
+
+`--collision solid` swaps in a plain box (studs drawn, not collided) for comparison.
 
 ## What the gripper can actually do
 
 The SO-101 gripper is **not** a parallel jaw: one finger is fixed and the other is a
-finger on a hinge about 58 mm from its pad. Two consequences shape everything here, and
-both are easy to get wrong:
+finger on a hinge above the pads. Three consequences shape everything here, and all of
+them fail silently rather than loudly:
 
-1. **The centre of the jaw opening moves.** Because only one jaw moves, the midpoint
-   between the pads sits on the tool centre point at exactly one gap (15.8 mm) and drifts
-   toward the moving jaw as the jaws open. Approaching a block with the jaws wide and the
-   TCP on the block's centre therefore puts the block a couple of millimetres *inside*
-   the fixed pad, and the descent collides with the gripper's own finger.
-2. **Opening the jaws only frees the block on one side.** The fixed pad does not retreat,
-   so after releasing, the block is still resting against it with zero clearance. Lifting
-   straight up drags the block off the stack. The expert slides sideways first.
-
-Run the measurement tool to see the numbers for yourself:
+1. **The jaw gap depends on the height you measure it at.** Past a few degrees the
+   moving pad is tilted by the gripper angle — leaning in at the top, splayed out at the
+   tip. The closest approach between the pads is up near the hinge, but a block on the
+   table is pinched much lower down, where the jaws are wider. Commanding a grip from
+   the closest-approach gap closed the jaws on air beside a 32 mm brick, ~9 mm short of
+   it. `SO101Kinematics.jaw_opening(angle, depth)` computes the gap at a given depth from
+   the pad geometry, and the expert sets every gap at the block's top edge.
+2. **The centre of the jaw opening moves.** Only one jaw moves, so the midpoint between
+   the pads shifts as the jaws open. Approaching a block with the jaws wide and the tool
+   centre on the block puts the block inside the fixed pad.
+3. **Opening the jaws only frees the block on one side.** The fixed pad does not retreat,
+   so after releasing, the block is still resting against it. Lifting straight up drags
+   the block off the stack. The expert slides sideways first.
 
 ```bash
 python -m examples.so101_block_stacking.calibrate_gripper
 ```
 
-It reports the jaw gap, the vertical overlap of the pads, and — the number that matters
-most — how far the fingertips reach below the tool centre point, which is what keeps the
-expert from driving them into the table.
+prints the jaw gap, the vertical overlap of the pads, and how far the fingertips reach
+below the tool centre point — which is what keeps the expert from driving them into the
+table. The largest cube the jaws can pinch is about **40 mm**.
 
-**Maximum graspable cube: about 40 mm**, where jaw gap and pad overlap cross at 45°. The
-jaws travel further than that, but past 45° the moving finger has rotated out of overlap
-with the fixed one and there is nothing left to pinch against.
+### Workspace
 
-### Sizing
-
-The default is a **20 mm** cube, chosen well inside the gripper's limit for a reason that
-has nothing to do with the jaws: the arm's *vertical* workspace is the real constraint.
-Holding the gripper pointing straight down costs two of the arm's five joints, and the
-envelope that remains tops out near **z = 0.09 m** — far below the arm's ~0.35 m reach.
-Every waypoint, including the travel height above a growing stack, has to fit under that
-ceiling.
+The arm's *vertical* workspace is the binding constraint, not its reach. Holding the
+gripper pointing straight down costs two of its five joints, and the envelope that
+remains tops out near **z = 0.09 m** — far below the arm's ~0.35 m reach.
 
 ```bash
 python -m examples.so101_block_stacking.workspace
 ```
 
-That prints the reachable top-down envelope. Consult it before raising
+prints the reachable top-down envelope; consult it before raising
 `ExpertConfig.transit_height` or widening `SceneConfig.spawn_radius`. Out-of-envelope
-waypoints do not raise an error: the IK returns its closest non-converged guess, the arm
-quietly goes somewhere slightly wrong, and a carried block gets dragged off course. That
-failure mode looks exactly like bad physics and is not.
+waypoints do not raise: the IK returns its closest guess, the arm goes somewhere slightly
+wrong, and a carried block is dragged off course. The same is true of wrist rotation —
+`wrist_roll` stops at about ±160°, so of the four equivalent yaws for placing a square
+piece, the expert takes the least-rotation one *that the arm can reach*, not simply the
+least-rotation one.
 
-30 mm cubes mostly work, but a 3-high tower puts the last placement at the edge of the
-envelope, which is where the residual 5% failure rate comes from. For taller towers, use
-smaller cubes.
+## The expert
+
+A closed-loop waypoint machine: every lateral move happens at a fixed travel height and
+every vertical move at a fixed xy, motion is interpolated in Cartesian space (joint-space
+interpolation dips and sweeps through blocks), and it re-reads the world three times per
+piece — above the block before descending, after the jaws close, and at the end of the
+carry — so nudges and slip are corrected rather than compounded. For Duplo it turns the
+carried brick square to the one below, tracking the carried pose in the grasp-site frame
+so the rotation moves the brick predictably.
+
+It reads exact block poses. That is intentional — it is a demonstrator, and a policy
+trained on its output sees only images and joint angles.
 
 ## Files
 
-| file                   | what it does                                                        |
-| ---------------------- | ------------------------------------------------------------------- |
+| file                   | what it does                                                         |
+| ---------------------- | -------------------------------------------------------------------- |
 | `env.py`               | Gymnasium env, reward, success test, and the EnvHub `make_env`       |
-| `scene.py`             | builds the scene MJCF: table, blocks, cameras                       |
+| `scene.py`             | builds the scene MJCF; `SceneConfig` and the named `TASKS`            |
+| `pieces.py`            | piece specs: the cube, and the Duplo 2x2's collision model            |
+| `ldraw.py`             | resolves an official LDraw part into a render mesh                    |
 | `assets.py`            | fetches + patches the upstream SO-101 MJCF; holds measured constants |
-| `kinematics.py`        | damped-least-squares IK on the MuJoCo model (no Placo needed)        |
-| `expert.py`            | closed-loop scripted stacker                                        |
-| `demo.py`              | run / watch / record / measure success rate                          |
-| `record_dataset.py`    | write demonstrations as a `LeRobotDataset`                           |
-| `calibrate_gripper.py` | re-derive the gripper constants from the model                       |
-| `workspace.py`         | print the reachable top-down envelope                                |
+| `kinematics.py`        | IK on the MuJoCo model, and the height-dependent jaw model            |
+| `expert.py`            | closed-loop scripted stacker                                         |
+| `demo.py`              | run / watch / film / measure success rate                             |
+| `record_dataset.py`    | write demonstrations as a `LeRobotDataset`                            |
+| `calibrate_gripper.py` | re-derive the gripper constants from the model                        |
+| `workspace.py`         | print the reachable top-down envelope                                 |
 
-Tests are in `tests/test_so101_block_stacking.py` and skip cleanly when MuJoCo or the
-network is unavailable:
+Tests are in `tests/test_so101_block_stacking.py` and `tests/test_so101_duplo.py`, and
+skip cleanly when MuJoCo or the network is unavailable:
 
 ```bash
-MUJOCO_GL=egl python -m pytest tests/test_so101_block_stacking.py -q
+MUJOCO_GL=egl python -m pytest tests/test_so101_block_stacking.py tests/test_so101_duplo.py -q
 ```
 
-They pin the measured gripper constants against the live model, so if the upstream SHA
-or the pad geometry changes and the constants go stale, the tests say so instead of the
-arm quietly missing.
+## Two patches applied to the upstream arm model
 
-## Two patches applied to the upstream model
+`assets.py` rewrites the fetched MJCF before use. Both are necessary, not cosmetic:
 
-`assets.py` rewrites the fetched MJCF before use. Both patches are necessary, not
-cosmetic:
-
-- **Jaw collision geometry.** Upstream, both jaws collide as meshes, and MuJoCo collides
-  meshes by their *convex hull*. The hull of the fixed jaw and the hull of the moving jaw
-  overlap by 13.6 mm at every gripper angle — the space between the fingers is solid as
-  far as the collision engine is concerned, so nothing can ever be grasped. The two jaw
-  meshes are demoted to visual-only and replaced with box pads on the real finger faces.
+- **Jaw collision geometry.** Upstream, both jaws collide as meshes, and their convex
+  hulls overlap by 13.6 mm at every gripper angle — the space between the fingers is
+  solid as far as the collision engine is concerned, so nothing can ever be grasped. The
+  jaw meshes are demoted to visual-only and replaced with box pads on the finger faces.
 - **Wrist camera.** The upstream `_camera` variant models the mount and the module body
-  but declares no `<camera>`, so it renders nothing. One is added at the module, offset
-  just past its front face — at the body origin it renders the inside of its own shell.
+  but declares no `<camera>`, so it renders nothing. One is added, just past the front
+  face of the module.
 
-The download is cached; the patch is re-applied every run. Caching the patch means edits
-to the constants silently do nothing until someone clears the cache by hand.
+The download is cached; the patch is re-applied every run, so edits to the constants take
+effect immediately.
 
 ## Limitations
 
-- **Cubes, not interlocking bricks.** Blocks stack by resting on each other. Modelling a
-  LEGO-style stud-and-socket clutch would need the recess built from several convex
-  pieces (MuJoCo has no concave collision primitive) and turns the task into precision
-  insertion — a much harder problem than stacking.
-- **No wrist force sensing.** Grasp success is inferred from geometry and contact, not
-  from a load cell.
-- **Blocks spawn upright** and separated, always inside the reachable annulus. There is
-  no clutter, no stacked start state, and no toppled blocks to recover from.
-- **The expert reads exact block poses.** That is intentional — it is a demonstrator, and
-  a policy trained on its output sees only images and joint angles. It is not a baseline
-  for a vision policy.
-- **Sim-to-real is untested.** The joint order, action semantics and camera placement are
-  matched to the real SO-101 deliberately, but nothing here has been validated on
-  hardware, and the servo gains in the upstream MJCF are an approximation of the STS3215.
+- **Duplo seats but does not clutch.** See above: no interference fit, so a stacked brick
+  can be lifted straight off. Tipping it sideways still requires lifting it clear of the
+  studs, which is the behaviour that matters for stacking.
+- **One brick type, two at a time.** The Duplo task is yellow onto blue. The code supports
+  more colours (`SceneConfig(piece="duplo_2x2", colors=(...), order="listed")`), but only
+  the two-brick task is validated; taller Duplo towers run into the vertical-workspace
+  ceiling quickly at 19.2 mm per brick.
+- **Pieces spawn upright** and separated, inside the reachable annulus. No clutter, no
+  pre-stacked or toppled start states.
+- **Sim-to-real is untested.** Joint order, action semantics and camera placement match
+  the real SO-101 deliberately, but nothing here has been validated on hardware, the
+  gripper pads approximate the curved real fingers, and the servo gains in the upstream
+  MJCF approximate the STS3215.
