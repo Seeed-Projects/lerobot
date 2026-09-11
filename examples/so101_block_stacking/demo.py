@@ -131,7 +131,9 @@ def write_mp4(frames: list[np.ndarray], path: Path, fps: int = CONTROL_FPS) -> N
     import av
 
     h, w = frames[0].shape[:2]
-    with av.open(str(path), mode="w") as container:
+    # faststart puts the index at the front, so a browser or chat preview can start
+    # playing before it has downloaded the whole file.
+    with av.open(str(path), mode="w", options={"movflags": "faststart"}) as container:
         stream = container.add_stream("libx264", rate=fps)
         stream.width, stream.height = w, h
         stream.pix_fmt = "yuv420p"
