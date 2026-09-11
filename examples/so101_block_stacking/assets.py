@@ -150,6 +150,17 @@ def jaw_center_offset(gap_m: float) -> float:
     return 0.5 * (gap_m - GAP_AT_NEUTRAL_M)
 
 
+# Gear backlash per arm joint, from the upstream model's (unused) `backlash` class.
+BACKLASH_RAD = 0.008726646259971648  # 0.5 deg
+BACKLASH_JOINTS = (
+    ("shoulder", "shoulder_pan"),
+    ("upper_arm", "shoulder_lift"),
+    ("lower_arm", "elbow_flex"),
+    ("wrist", "wrist_flex"),
+    ("gripper", "wrist_roll"),
+)
+
+
 def write_if_changed(dst: Path, text: str) -> None:
     """Atomically replace `dst` with `text`, unless it already holds exactly that.
 
@@ -215,7 +226,7 @@ def _box(name: str, pos, half, rgba) -> ET.Element:
     )
 
 
-def patch_arm_mjcf(src: Path, dst: Path) -> Path:
+def patch_arm_mjcf(src: Path, dst: Path, backlash: bool = False) -> Path:
     """Apply the grasping + camera patches to the upstream arm MJCF."""
     tree = ET.parse(src)
     root = tree.getroot()
@@ -273,12 +284,44 @@ def patch_arm_mjcf(src: Path, dst: Path) -> Path:
         )
     )
 
+    # --- Optional patch 3: gear backlash --------------------------------------
+    # The upstream model defines a `backlash` joint class (+-0.5 deg of free play, the
+    # STS3215's gear lash) but never uses it. With `backlash`, each arm joint gets an
+    # unactuated hinge in series with it, free within that range. The servo's encoder
+    # reads the motor side, so this play is invisible to the joint readings -- which is
+    # exactly why it matters: the arm is not quite where its sensors say.
+    if backlash:
+        for body_name, joint_name in BACKLASH_JOINTS:
+            body = bodies[body_name]
+            main = next(j for j in body.findall("joint") if j.get("name") == joint_name)
+            at = list(body).index(main) + 1
+            body.insert(
+                at,
+                ET.Element(
+                    "joint",
+                    {
+                        "name": f"{joint_name}_backlash",
+                        "type": "hinge",
+                        "axis": main.get("axis", "0 0 1"),
+                        "limited": "true",
+                        "range": f"{-BACKLASH_RAD:.6g} {BACKLASH_RAD:.6g}",
+                        "damping": "0.01",
+                        "frictionloss": "0",
+                        "armature": "0.01",
+                        # Gear lash ends at a hard stop. MuJoCo joint limits are soft by
+                        # default, and with the default stiffness the play ran to ~1 deg
+                        # under load -- double the modelled lash.
+                        "solreflimit": "0.001 1",
+                    },
+                ),
+            )
+
     dst.parent.mkdir(parents=True, exist_ok=True)
     write_if_changed(dst, ET.tostring(root, encoding="unicode"))
     return dst
 
 
-def ensure_so101_mjcf(cache_dir: Path | None = None) -> Path:
+def ensure_so101_mjcf(cache_dir: Path | None = None, backlash: bool = False) -> Path:
     """Fetch (once) and patch the SO-101 arm MJCF. Returns the patched XML path.
 
     The download is cached; the *patch* is always re-applied. Patching is a sub-millisecond
@@ -287,7 +330,8 @@ def ensure_so101_mjcf(cache_dir: Path | None = None) -> Path:
     debugging time while this example was being written.
     """
     root = fetch_so101_assets(cache_dir)
-    return patch_arm_mjcf(root / ARM_XML, root / "so101_patched.xml")
+    name = "so101_patched_backlash.xml" if backlash else "so101_patched.xml"
+    return patch_arm_mjcf(root / ARM_XML, root / name, backlash=backlash)
 
 
 if __name__ == "__main__":

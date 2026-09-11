@@ -42,6 +42,7 @@ from .assets import PAD_TIP_BELOW_SITE
 from .expert import ExpertConfig, StackingExpert, WorldState
 from .kinematics import ALL_JOINTS, SO101Kinematics, yaw_axis
 from .pieces import wrap_quarter_turn
+from .realism import REALISM, EpisodeErrors, RealismConfig
 from .scene import TASKS, SceneConfig, write_scene
 
 # 20 physics substeps at 1/600 s = 30 Hz control, matching typical LeRobot datasets.
@@ -76,6 +77,10 @@ class TaskConfig:
     # against the fixed jaw, which does not open. Ending the episode on that one frame
     # froze the arm mid-release and scored a sound stack as a failure.
     success_hold_steps: int = 10
+    # How wrong the controller is about the world and about itself: "ideal", "realistic",
+    # or a RealismConfig. See realism.py. Only what the controller sees is affected;
+    # scoring always uses the true state.
+    realism: str | RealismConfig = "ideal"
     settle_steps: int = 60  # physics steps after reset, to let blocks come to rest
 
 
@@ -94,6 +99,14 @@ class SO101StackEnv(gym.Env):
         super().__init__()
         self.scene_cfg = scene or SceneConfig()
         self.task_cfg = task or TaskConfig()
+        r = self.task_cfg.realism
+        self.realism: RealismConfig = REALISM[r] if isinstance(r, str) else r
+        if self.realism.backlash and not self.scene_cfg.backlash:
+            self.scene_cfg = replace(self.scene_cfg, backlash=True)
+        self._errors = EpisodeErrors(self.realism, np.random.default_rng(0), len(ALL_JOINTS))
+        # Press-fit force law, only for interlocking pieces with the "snap" model.
+        self._fit = self.scene_cfg.collision == "snap" and getattr(self.scene_cfg.spec, "fit_force", 0) > 0
+        self._fit_tendons: list[tuple[int, int, int]] | None = None  # (tendon, block i, block j)
         self.obs_type = obs_type
         self.render_mode = render_mode
 
@@ -182,19 +195,43 @@ class SO101StackEnv(gym.Env):
         )
         return pos, yaw
 
+    @property
+    def joint_offset(self) -> np.ndarray:
+        """This episode's calibration error: true angle minus encoder reading."""
+        return self._errors.joint_offset.copy()
+
+    def measured_joints(self) -> np.ndarray:
+        """Joint angles as the encoders report them (true angles minus calibration error)."""
+        return self.joint_positions() - self._errors.joint_offset
+
     def world_state(self) -> WorldState:
+        """What a controller would know: encoder readings, and what the camera sees.
+
+        With realism on, the gripper position is the controller's *belief* -- forward
+        kinematics of the encoder readings -- not the truth, and block poses come through
+        `EpisodeErrors.look` (per-episode bias plus fresh noise on every call).
+        """
         pos, yaw = self.block_poses()
-        return WorldState(
-            q=self.joint_positions(),
-            site_pos=self.data.site_xpos[self._site].copy(),
-            block_pos=pos,
-            block_yaw=yaw,
-        )
+        if self.realism.ideal:
+            return WorldState(
+                q=self.joint_positions(),
+                site_pos=self.data.site_xpos[self._site].copy(),
+                block_pos=pos,
+                block_yaw=yaw,
+            )
+        q = self.measured_joints()
+        site, _ = self.kinematics.forward(q[:5], q[5])
+        seen_pos, seen_yaw = self._errors.look(pos, yaw)
+        return WorldState(q=q, site_pos=site, block_pos=seen_pos, block_yaw=seen_yaw)
 
     # -- gym API -----------------------------------------------------------
     def reset(self, *, seed: int | None = None, options: dict | None = None):
         super().reset(seed=seed)
         rng = self.np_random
+        # Errors get their own stream, derived from the seed, so that a given seed gives
+        # the same block layout at every realism level -- comparisons are then paired.
+        err_rng = np.random.default_rng(None if seed is None else [int(seed), 0x5EED])
+        self._errors = EpisodeErrors(self.realism, err_rng, len(ALL_JOINTS))
         cfg = self.scene_cfg
         half = self.spec.height / 2.0
 
@@ -217,8 +254,10 @@ class SO101StackEnv(gym.Env):
             self.data.qpos[adr : adr + 3] = [pts[k][0], pts[k][1], half]
             self.data.qpos[adr + 3 : adr + 7] = [np.cos(yaw / 2), 0.0, 0.0, np.sin(yaw / 2)]
 
-        self.data.qpos[self._jnt_qpos] = self.home_qpos
-        self.data.ctrl[:] = self.home_qpos
+        # The arm starts at home *as its encoders read it*; the true angles carry the
+        # calibration offset.
+        self.data.qpos[self._jnt_qpos] = self.home_qpos + self._errors.joint_offset
+        self.data.ctrl[:] = self.home_qpos + self._errors.joint_offset
         mujoco.mj_forward(self.model, self.data)
         for _ in range(self.task_cfg.settle_steps):
             mujoco.mj_step(self.model, self.data)
@@ -234,9 +273,11 @@ class SO101StackEnv(gym.Env):
 
     def step(self, action):
         action = np.clip(np.asarray(action, np.float64).reshape(-1), self._ctrl_low, self._ctrl_high)
-        self.data.ctrl[:] = action
+        # Commands are in encoder units; the servo lands at the true angle, offset by the
+        # calibration error.
+        self.data.ctrl[:] = np.clip(action + self._errors.joint_offset, self._ctrl_low, self._ctrl_high)
         for _ in range(N_SUBSTEPS):
-            mujoco.mj_step(self.model, self.data)
+            self._physics_step()
         self._steps += 1
 
         n_stacked, stacked = self._stack_progress()
@@ -275,7 +316,7 @@ class SO101StackEnv(gym.Env):
                 frames[cam] = r.render().copy()
             obs["pixels"] = frames
         if "agent_pos" in self.observation_space.spaces:
-            obs["agent_pos"] = self.joint_positions().astype(np.float32)
+            obs["agent_pos"] = self.measured_joints().astype(np.float32)
         if "environment_state" in self.observation_space.spaces:
             flat = []
             for adr in self._block_qpos:
@@ -358,6 +399,37 @@ class SO101StackEnv(gym.Env):
             reward += 0.25 * np.exp(-8.0 * d_place) / (n_total - 1)
         return reward
 
+    def _physics_step(self) -> None:
+        self._update_fit()
+        mujoco.mj_step(self.model, self.data)
+
+    def _update_fit(self) -> None:
+        """Press fit between interlocking bricks ("snap" collision model).
+
+        For each pair where one brick sits on the other with its studs engaged -- within
+        `fit_engage` of seated, centred to within the stud clearance -- the tendon joining
+        their centres gets `fit_force` of dry friction; otherwise none. Friction on the
+        tendon's length is friction on the bricks sliding apart or together along the
+        stack, solved implicitly by MuJoCo (see `DuploSpec.fit_force`).
+        """
+        if not self._fit:
+            return
+        m = self.model
+        if self._fit_tendons is None:
+            names = [n[len("block_") :] for n in self.block_names]
+            self._fit_tendons = []
+            for i, a in enumerate(names):
+                for j in range(i + 1, len(names)):
+                    tid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_TENDON, f"fit_{a}_{names[j]}")
+                    self._fit_tendons.append((tid, i, j))
+        spec = self.spec
+        pos = self.data.xpos
+        for tid, i, j in self._fit_tendons:
+            pi, pj = pos[self._block_bodies[i]], pos[self._block_bodies[j]]
+            s = abs(pj[2] - pi[2]) - spec.height  # 0 when one is seated on the other
+            engaged = -0.0005 <= s <= spec.fit_engage and np.linalg.norm(pj[:2] - pi[:2]) < 0.002
+            m.tendon_frictionloss[tid] = spec.fit_force if engaged else 0.0
+
     def settle_and_score(self, steps: int = 45) -> tuple[int, bool]:
         """Let the tower come to rest, then score it.
 
@@ -367,7 +439,7 @@ class SO101StackEnv(gym.Env):
         and a verdict taken right then reports failure on a stack that stands fine.
         """
         for _ in range(steps):
-            mujoco.mj_step(self.model, self.data)
+            self._physics_step()
         return self._stack_progress()
 
     def _info(self, n_stacked: int | None = None, success: bool | None = None) -> dict[str, Any]:
@@ -385,7 +457,14 @@ class SO101StackEnv(gym.Env):
         """A scripted demonstrator for this episode. Call after `reset()`."""
         spec = self.spec
         return StackingExpert(
-            self.kinematics, spec.width, cfg, block_height=spec.height, align_yaw=spec.align_yaw
+            self.kinematics,
+            spec.width,
+            cfg,
+            block_height=spec.height,
+            align_yaw=spec.align_yaw,
+            stud_height=spec.stud_height,
+            # A snap-fit brick has to be pushed on: set it down, then press.
+            press=self._fit,
         ).reset(self._order)
 
 
@@ -433,6 +512,7 @@ def make_env(n_envs: int = 1, use_async_envs: bool = False, cfg: Any | None = No
         "render_width",
         "render_height",
         "terminate_on_success",
+        "realism",
     )
     base_scene = TASKS[kwargs["task"]] if "task" in kwargs else SceneConfig()
     scene = replace(base_scene, **{k: kwargs[k] for k in scene_fields if k in kwargs})

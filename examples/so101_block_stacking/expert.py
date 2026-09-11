@@ -73,6 +73,12 @@ class Waypoint:
     measure_carry: bool = False
     # Set on the waypoint above the block: re-reads the block pose before descending.
     measure_pick: bool = False
+    # Set on the waypoint after letting go of a brick to press: re-reads where it landed.
+    measure_press: bool = False
+    # Set on the hover above the stack: line the carried brick up with the one below.
+    measure_align: bool = False
+    # Spiral-search radius while pressing (0 = plain move). See ExpertConfig.press_steps.
+    search_radius: float = 0.0
 
 
 @dataclass
@@ -110,6 +116,31 @@ class ExpertConfig:
     grip_steps: int = 14  # hold while the jaws close and load up
     place_settle: int = 20  # let the block come to rest before opening the jaws
     stall_timeout: int = 260  # control steps before a waypoint is abandoned
+    # Press placement (snap-fit bricks): set the brick down on the studs, let go, and push
+    # it home with the nearly closed jaws. With real position error this is how it has to
+    # be done -- lowering it straight into its seat while clamped only works if the arm
+    # knows exactly where both bricks are, and a stiff arm holding a brick a couple of mm
+    # off jams it; released, the brick is free to follow the domed studs into place.
+    press_hover: float = 0.001  # let go this far above the stud tops
+    press_depth: float = 0.003  # drive the fingertips this far below the seated stud tops
+    press_gap: float = 0.004  # jaws nearly closed while pressing
+    press_settle: int = 25  # control steps to hold the push
+    # Pressing a brick that is a fraction of a mm off jams it: the wall ribs rest on the
+    # stud domes, and the high-friction fingertips pin it sideways so the domes cannot
+    # guide it in -- it sticks ~1 mm up however hard it is pushed (27 N measured). So the
+    # push is a spiral search, the standard peg-in-hole move under position error: keep
+    # pushing down while circling outward, and the brick drops in where the studs are.
+    press_steps: int = 90  # control steps of spiral pressing (3 s)
+    press_turns: float = 3.0
+    press_search_radius: float = 0.0015  # m
+    # Before letting go of a brick to press, line it up with the one below by looking at
+    # the two *relative to each other* -- which cancels the camera's bias and the arm's
+    # calibration error, since it measures the result instead of trusting the command.
+    align_samples: int = 12  # camera looks averaged per correction (noise falls as 1/sqrt)
+    align_tol: float = 0.0007  # m: good enough to let go
+    align_yaw_tol: float = 0.026  # rad (1.5 deg)
+    align_max_rounds: int = 5
+    align_preload: float = 0.003  # m overshoot, so every correction ends moving the same way
 
 
 def _rot_z(yaw: float, v: np.ndarray) -> np.ndarray:
@@ -128,11 +159,19 @@ class StackingExpert:
         *,
         block_height: float | None = None,
         align_yaw: bool = False,
+        stud_height: float = 0.0,
+        press: bool = False,
     ):
         self.ik = kinematics
         self.block_width = block_width  # face-to-face span the jaws close on
         self.block_height = block_width if block_height is None else block_height  # stacking pitch
         self.align_yaw = align_yaw
+        self.stud_height = stud_height
+        self.press = press  # set down and press, instead of lowering straight into the seat
+        self._grip_depth = 0.0
+        self._align_samples: list[tuple] = []
+        self._align_round = 0
+        self.align_log: list[float] = []  # lateral error (m) seen at each alignment check
         self.cfg = cfg or ExpertConfig()
         self._order: list[int] = []
         self._level = 0
@@ -254,6 +293,7 @@ class StackingExpert:
         # are tightest around the block (the clearance that matters on approach) and
         # where the moving pad first touches it (the gap that decides whether it grips).
         depth = max(grasp_z - self.block_height, 0.0)
+        self._grip_depth = depth
         ik = self.ik
         _, self._open_centre = ik.jaw_opening(ik.gripper_angle_for_gap(open_gap, depth), depth)
 
@@ -286,6 +326,61 @@ class StackingExpert:
         # rises above the nominal transit height.
         travel_z = max(cfg.transit_height, place_site[2] + cfg.stack_clearance)
         back = place_site - self._back_off * place_axis
+        if self.press:
+            set_down = place_site + np.array([0.0, 0.0, self._set_down_lift()])
+            back = set_down - self._back_off * place_axis
+            up = [back[0], back[1], travel_z]
+            tail = [
+                at(
+                    set_down,
+                    hold_gap,
+                    jaw=place_axis,
+                    tol=0.004,
+                    settle=cfg.settle_steps,
+                    label=f"setdown[{bi}]",
+                ),
+                at(set_down, release_gap, jaw=place_axis, settle=cfg.grip_steps, label=f"release[{bi}]"),
+                at(back, release_gap, jaw=place_axis, settle=cfg.settle_steps, label=f"backoff[{bi}]"),
+                at(up, open_gap, jaw=place_axis, measure_press=True, label=f"raise[{bi}]"),
+                # Positions filled in by _apply_press_measurement, once the brick has landed.
+                at(up, cfg.press_gap, jaw=place_axis, label=f"pressover[{bi}]"),
+                at(
+                    up, cfg.press_gap, jaw=place_axis, tol=0.05, settle=cfg.press_settle, label=f"press[{bi}]"
+                ),
+                at(up, cfg.press_gap, jaw=place_axis, label=f"pressup[{bi}]"),
+            ]
+        else:
+            tail = [
+                at(
+                    place_site,
+                    hold_gap,
+                    jaw=place_axis,
+                    tol=0.004,
+                    settle=cfg.place_settle,
+                    label=f"place[{bi}]",
+                ),
+                at(place_site, release_gap, jaw=place_axis, settle=cfg.grip_steps, label=f"release[{bi}]"),
+                # Opening the jaws frees the block on the MOVING side only -- the fixed jaw
+                # does not move, so the block is left resting against it with zero
+                # clearance. Lifting from here drags the block off the stack by its
+                # fixed-pad face (a ~1.5 N contact, and the single biggest cause of failed
+                # stacks). Slide the gripper back along the jaw axis first to break that
+                # contact, and only then go up. Must stay under the moving-side clearance,
+                # release_gap - block_width.
+                at(back, release_gap, jaw=place_axis, settle=cfg.settle_steps, label=f"backoff[{bi}]"),
+                at([back[0], back[1], travel_z], open_gap, jaw=place_axis, label=f"retreat[{bi}]"),
+            ]
+        if self.press:
+            # Hover above the stack and line the brick up before letting go.
+            tail[0].measure_align = True
+            tail[0].settle = cfg.align_samples
+            for wp in tail:  # aim the push from averaged looks too, not a single one
+                if wp.measure_press:
+                    wp.settle = cfg.align_samples
+                if wp.label.startswith("press["):
+                    wp.search_radius = cfg.press_search_radius
+            self.align_log = []
+            self._align_round = 0
         return [
             # Rise in place first, so the very first lateral move also starts high.
             at([state.site_pos[0], state.site_pos[1], travel_z], open_gap, label=f"rise[{bi}]"),
@@ -304,19 +399,118 @@ class StackingExpert:
                 measure_carry=True,
                 label=f"transit[{bi}]",
             ),
-            at(
-                place_site, hold_gap, jaw=place_axis, tol=0.004, settle=cfg.place_settle, label=f"place[{bi}]"
-            ),
-            at(place_site, release_gap, jaw=place_axis, settle=cfg.grip_steps, label=f"release[{bi}]"),
-            # Opening the jaws frees the block on the MOVING side only -- the fixed jaw
-            # does not move, so the block is left resting against it with zero clearance.
-            # Lifting from here drags the block off the stack by its fixed-pad face (a
-            # ~1.5 N contact, and the single biggest cause of failed stacks). Slide the
-            # gripper back along the jaw axis first to break that contact, and only then
-            # go up. Must stay under the moving-side clearance, release_gap - block_width.
-            at(back, release_gap, jaw=place_axis, settle=cfg.settle_steps, label=f"backoff[{bi}]"),
-            at([back[0], back[1], travel_z], open_gap, jaw=place_axis, label=f"retreat[{bi}]"),
+            *tail,
         ]
+
+    def _set_down_lift(self) -> float:
+        """Height of the set-down pose above the exact place pose, in press mode."""
+        return self.stud_height + self.cfg.press_hover - self.cfg.place_gap if self.press else 0.0
+
+    def _relative_look(self, state: WorldState) -> tuple[np.ndarray, float, np.ndarray]:
+        """Carried brick relative to the one below, as the camera sees them right now."""
+        bi = self._order[self._level]
+        below = self._order[self._level - 1]
+        rel = np.asarray(state.block_pos[bi], float) - np.asarray(state.block_pos[below], float)
+        dyaw = wrap_quarter_turn(float(state.block_yaw[bi]) - float(state.block_yaw[below]))
+        lever = np.asarray(state.block_pos[bi], float) - np.asarray(state.site_pos, float)
+        return (
+            rel,
+            dyaw,
+            lever,
+            np.asarray(state.block_pos[bi], float),
+            np.asarray(state.block_pos[below], float),
+        )
+
+    def _apply_align(self, state: WorldState):
+        """Nudge the hovering brick square over the one below, before letting go.
+
+        Uses only *relative* observations (carried brick minus the brick below, in the
+        same images), averaged over `align_samples` looks. Any bias the camera has is
+        common to both bricks and cancels; any calibration error in the arm is irrelevant
+        because this measures where the brick went, not where the arm was told to go.
+        What is left is the per-look noise, cut by averaging. If it is not yet within
+        tolerance, a corrected hover is inserted and measured again.
+        """
+        cfg = self.cfg
+        if not self._align_samples:
+            return
+        rel = np.mean([smp[0] for smp in self._align_samples], axis=0)
+        dyaw = float(np.mean([smp[1] for smp in self._align_samples]))
+        lever = np.mean([smp[2] for smp in self._align_samples], axis=0)
+        want = np.array([0.0, 0.0, self.block_height + self.stud_height + cfg.press_hover])
+        err = rel - want
+        self.align_log.append(float(np.linalg.norm(err[:2])))
+        if (
+            np.linalg.norm(err[:2]) < cfg.align_tol
+            and abs(dyaw) < cfg.align_yaw_tol
+            and abs(err[2]) < cfg.align_tol
+        ) or self._align_round >= cfg.align_max_rounds:
+            return
+        self._align_round += 1
+
+        # Turning the wrist rotates the brick about the site, not about its own centre,
+        # so a yaw correction also moves it; compensate for that lever.
+        turn = -dyaw
+        swing = _rot_z(turn, lever) - lever
+        shift = np.array([-err[0] - swing[0], -err[1] - swing[1], -err[2]])
+        here = self._wps[self._idx]
+        axis = _rot_z(turn, np.asarray(here.jaw_axis, float))
+        hover = np.asarray(here.pos, float) + shift
+        for wp in self._wps[self._idx + 1 :]:
+            if wp.label.startswith("release"):
+                wp.pos = hover.copy()
+            elif wp.label.startswith("backoff"):
+                wp.pos = hover - self._back_off * axis
+            elif wp.label.startswith("raise"):
+                back = hover - self._back_off * axis
+                wp.pos = np.array([back[0], back[1], wp.pos[2]])
+            wp.jaw_axis = axis
+        # Gear backlash turns a small corrective move into no move at all: reversing
+        # direction first takes up the lash (a 3.3 mm correction moved the brick 1.1 mm,
+        # and alignment stalled ~1.5 mm out). So every correction approaches its target
+        # from the same side -- overshoot along the jaw axis, then come back -- leaving
+        # the lash taken up the same way each time, so the correction actually lands.
+        preload = hover + cfg.align_preload * np.array([axis[0], axis[1], 0.0])
+        common = {
+            "jaw_axis": axis,
+            "gripper_gap": here.gripper_gap,
+            "grip_depth": here.grip_depth,
+            "tol": here.tol,
+        }
+        label = here.label.replace("setdown", "align")
+        self._wps[self._idx + 1 : self._idx + 1] = [
+            Waypoint(pos=preload, settle=2, label=label, **common),
+            Waypoint(pos=hover, settle=cfg.align_samples, measure_align=True, label=label, **common),
+        ]
+
+    def _apply_press_measurement(self, state: WorldState):
+        """Aim the push at where the released brick actually landed.
+
+        After letting go, the brick sits on the studs somewhere near its slot -- the
+        domes have started to guide it, but it has not been pushed home. Look at it
+        again and press straight down on its centre, driving the fingertips a few mm
+        below where the stud tops will be once it is seated.
+        """
+        bi = self._order[self._level]
+        below = self._order[self._level - 1]
+        if self._align_samples:  # averaged over the looks taken while pausing above it
+            seen = np.mean([smp[3] for smp in self._align_samples], axis=0)
+            support = np.mean([smp[4] for smp in self._align_samples], axis=0)
+        else:
+            seen = np.asarray(state.block_pos[bi], float)
+            support = np.asarray(state.block_pos[below], float)
+        axis = self._wps[self._idx].jaw_axis
+        angle = self.ik.gripper_angle_for_gap(self.cfg.press_gap, self._grip_depth)
+        _, centre = self.ik.jaw_opening(angle, self._grip_depth)
+        stud_tops_seated = support[2] + 1.5 * self.block_height + self.stud_height
+        xy = seen[:2] - centre * axis[:2]
+        press_z = stud_tops_seated + self.ik.pad_depth(angle) - self.cfg.press_depth
+        travel_z = self._wps[self._idx].pos[2]
+        for wp in self._wps[self._idx + 1 :]:
+            if wp.label.startswith("press["):
+                wp.pos = np.array([xy[0], xy[1], press_z])
+            elif wp.label.startswith(("pressover", "pressup")):
+                wp.pos = np.array([xy[0], xy[1], travel_z])
 
     def _apply_carry_measurement(self, state: WorldState):
         """Re-aim the place waypoints using where the block *actually* sits in the jaws.
@@ -339,7 +533,8 @@ class StackingExpert:
         axis = yaw_axis(place_yaw)
         cfg = self.cfg
         travel_z = max(cfg.transit_height, place_site[2] + cfg.stack_clearance)
-        back = place_site - self._back_off * axis
+        set_down = place_site + np.array([0.0, 0.0, self._set_down_lift()])
+        back = set_down - self._back_off * axis
         for wp in self._wps[self._idx + 1 :]:
             if wp.label.startswith("lift"):
                 wp.pos = np.array([wp.pos[0], wp.pos[1], travel_z])
@@ -347,11 +542,11 @@ class StackingExpert:
             wp.jaw_axis = axis
             if wp.label.startswith("transit"):
                 wp.pos = np.array([place_site[0], place_site[1], travel_z])
-            elif wp.label.startswith(("place", "release")):
-                wp.pos = place_site.copy()
+            elif wp.label.startswith(("place", "release", "setdown")):
+                wp.pos = set_down.copy()
             elif wp.label.startswith("backoff"):
                 wp.pos = back.copy()
-            elif wp.label.startswith("retreat"):
+            elif wp.label.startswith(("retreat", "raise")):
                 wp.pos = np.array([back[0], back[1], travel_z])
 
     def _apply_pick_measurement(self, state: WorldState):
@@ -429,6 +624,11 @@ class StackingExpert:
 
         # --- Cartesian interpolation toward the waypoint ---------------------
         goal = wp.pos if wp.pos is not None else self._cart
+        if wp.search_radius > 0:  # spiral outward while pushing down
+            frac = min(1.0, self._steps_on_wp / max(1, cfg.press_steps))
+            ang = 2.0 * np.pi * cfg.press_turns * frac
+            r = wp.search_radius * frac
+            goal = goal + np.array([r * np.cos(ang), r * np.sin(ang), 0.0])
         delta = goal - self._cart
         dist = float(np.linalg.norm(delta))
         max_step = cfg.max_cart_speed * control_dt
@@ -440,6 +640,7 @@ class StackingExpert:
         # --- jaw yaw: set through wrist_roll, interpolated in joint space ------
         if self._steps_on_wp == 0:
             self._roll_goal = self._plan_roll(wp)
+            self._align_samples = []
         droll = self._roll_goal - self._roll_cmd
         self._roll_cmd += float(
             np.clip(droll, -cfg.max_yaw_speed * control_dt, cfg.max_yaw_speed * control_dt)
@@ -465,13 +666,23 @@ class StackingExpert:
         self._steps_on_wp += 1
         at_goal = dist <= max_step and abs(droll) < 1e-3 and grip_reached
         tracking = np.max(np.abs(self._q_cmd[:5] - q_now[:5])) < wp.tol
-        if (at_goal and tracking) or self._steps_on_wp > cfg.stall_timeout:
+        if wp.search_radius > 0:  # a search ends on its timer, not on reaching a point
+            finished = self._steps_on_wp >= cfg.press_steps
+        else:
+            finished = (at_goal and tracking) or self._steps_on_wp > cfg.stall_timeout
+        if finished:
             self._hold += 1
+            if wp.measure_align or wp.measure_press:
+                self._align_samples.append(self._relative_look(state))
             if self._hold > wp.settle:
                 if wp.measure_carry:
                     self._apply_carry_measurement(state)
                 if wp.measure_pick:
                     self._apply_pick_measurement(state)
+                if wp.measure_press:
+                    self._apply_press_measurement(state)
+                if wp.measure_align:
+                    self._apply_align(state)
                 self._advance()
         return self._q_cmd.copy()
 

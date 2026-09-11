@@ -174,6 +174,53 @@ wrong, and a carried block is dragged off course. The same is true of wrist rota
 piece, the expert takes the least-rotation one *that the arm can reach*, not simply the
 least-rotation one.
 
+## Realistic mode
+
+The numbers above come from an idealised setup: the expert reads exact block poses, the
+arm goes exactly where it is told, and a Duplo brick drops into place on its own. A real
+SO-101 has none of that. `--realism realistic --collision snap` removes each shortcut:
+
+- **Camera error** — block poses as a camera would report them: a per-episode bias
+  (σ 1.5 mm) plus fresh noise on every look (σ 1.0 mm, 1.5°).
+- **Calibration error** — each joint's encoder is off by a constant per episode
+  (σ 0.5°). The controller's idea of where its gripper is comes from those readings.
+- **Backlash** — ±0.5° of free play in every arm joint (the upstream model defines this
+  and never uses it), invisible to the encoders.
+- **A snap fit** — domed stud tops that guide a slightly-off brick into place, plus a
+  press fit: a brick set on the studs stops ~1.2 mm short of seated, takes ~3 N to push
+  home, and then holds against ~4 N. Placement is geometric; the press fit is dry friction
+  between the two bricks (see `DuploSpec.fit_force` for why it is not rigid interference).
+
+Every number in `realism.py` is an assumption meant to be in the right range for a hobby
+arm with a calibrated camera, not a measurement of a particular robot. The force values
+are plausible, not measured on real Duplo. Errors are seeded separately from the block
+layout, so a seed gives the same layout at every realism level.
+
+Under those errors the expert changes how it places a snap-fit brick: it sets the brick
+down just above the studs, lines it up against the brick below by *relative* camera looks
+(averaged, so the per-look noise falls; relative, so the camera's bias and the arm's
+calibration cancel; each correction approached from the same side, so backlash cannot
+swallow it), lets go, and presses it home with a small spiral search — the standard
+peg-in-hole move, because pressing straight down on a brick a fraction of a mm off just
+jams it on the stud domes.
+
+Measured on seeds 0–49, scored as seated only when pushed fully home:
+
+| strategy (realistic error)                        | success |
+| ------------------------------------------------- | ------- |
+| place exactly (the ideal-mode expert)            | 18/50   |
+| set down, align, plain press                      | 22/50   |
+| set down, align, spiral-search press (default)    | 32/50   |
+| any of them with perfect information              | 30/30   |
+
+The remaining failures split between bricks pushed nearly home (~0.7 mm short) and
+bricks that landed 4–6 mm off, beyond what the spiral covers. Re-grasping and retrying is
+the obvious next step and is not implemented.
+
+```bash
+MUJOCO_GL=egl python -m examples.so101_block_stacking.demo --task duplo_yellow_on_blue --collision snap --realism realistic --episodes 20 --quiet
+```
+
 ## The expert
 
 A closed-loop waypoint machine: every lateral move happens at a fixed travel height and

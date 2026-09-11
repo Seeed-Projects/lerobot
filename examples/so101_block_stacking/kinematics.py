@@ -333,6 +333,20 @@ class SO101Kinematics:
         moving_face, _ = section(self.moving_pad_id)
         return moving_face - fixed_face, 0.5 * (moving_face + fixed_face)
 
+    def pad_depth(self, angle: float) -> float:
+        """Depth below the grasp site of the lowest point of either pad, at `angle`."""
+        m, d = self.model, self._data
+        d.qpos[self.gripper_qpos_adr] = angle
+        mujoco.mj_kinematics(m, d)
+        site_rot = d.site_xmat[self.site_id].reshape(3, 3)
+        site_pos = d.site_xpos[self.site_id]
+        low = 0.0
+        for gid in (self.fixed_pad_id, self.moving_pad_id):
+            rot = d.geom_xmat[gid].reshape(3, 3)
+            corners = (_BOX_CORNERS * m.geom_size[gid]) @ rot.T + d.geom_xpos[gid]
+            low = min(low, float(((corners - site_pos) @ site_rot)[:, 2].min()))
+        return -low
+
     def gripper_angle_for_gap(self, gap_m: float, depth: float | None = None) -> float:
         """Gripper angle that opens the jaws to `gap_m`.
 

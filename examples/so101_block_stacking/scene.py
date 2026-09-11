@@ -72,6 +72,8 @@ class SceneConfig:
     # For interlocking pieces: "studded" models the hollow underside and studs, so a
     # brick seats over the one below; "solid" is a plain box with studs drawn on.
     collision: str = "studded"
+    # Gear backlash in the arm joints (see assets.py). Off by default: the ideal arm.
+    backlash: bool = False
     # Annulus (metres from the base) that blocks spawn in. Tuned to the reachable
     # top-down workspace measured by `workspace.py`.
     spawn_radius: tuple[float, float] = (0.17, 0.25)
@@ -136,10 +138,30 @@ TASKS: dict[str, SceneConfig] = {
 
 
 def build_scene_xml(cfg: SceneConfig) -> str:
-    arm_xml = ensure_so101_mjcf()
+    arm_xml = ensure_so101_mjcf(backlash=cfg.backlash)
     spec = cfg.spec
     meshdir = Path(arm_xml).parent / "assets"  # the arm's <compiler meshdir> applies here
     blocks = "".join(spec.body_xml(color, color, cfg.collision) for color in cfg.block_colors)
+    # Press-fit tendons: one between every pair of bricks, anchored at their centres. The
+    # env switches each one's dry friction on only while that pair is engaged.
+    tendons = ""
+    if cfg.collision == "snap" and getattr(spec, "fit_force", 0) > 0:
+        names = cfg.block_colors
+        pairs = [(a, b) for i, a in enumerate(names) for b in names[i + 1 :]]
+        tendons = (
+            "<tendon>"
+            + "".join(
+                f'<spatial name="fit_{a}_{b}" frictionloss="0" width="0.0005" rgba="0 0 0 0" group="3" '
+                # group 3 keeps it out of camera images (a zero-alpha tendon is still drawn).
+                # Near-hard dry friction. With the solver defaults the friction constraint is
+                # soft enough to act like a damper: a brick set on the studs slid home under
+                # its own weight at ~10 mm/s. At this impedance creep is ~0.003 mm/s.
+                f'solreffriction="0.001 1" solimpfriction="0.9999 0.9999 0.001 0.5 2">'
+                f'<site site="{a}_c"/><site site="{b}_c"/></spatial>'
+                for a, b in pairs
+            )
+            + "</tendon>"
+        )
 
     return f"""<mujoco model="so101_block_stacking_scene">
     <include file="{Path(arm_xml).name}"/>
@@ -185,6 +207,7 @@ def build_scene_xml(cfg: SceneConfig) -> str:
         <camera name="top" pos="0.22 0 0.62" xyaxes="{look_at((0.22, 0.0, 0.62), WORKSPACE_CENTER)}" fovy="55"/>
 {blocks}
     </worldbody>
+    {tendons}
 </mujoco>
 """
 

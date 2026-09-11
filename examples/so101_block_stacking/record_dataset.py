@@ -113,6 +113,15 @@ def main(argv=None) -> int:
     ap.add_argument("--episodes", type=int, default=50)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--task", default="cubes", choices=sorted(TASKS), help="named task preset")
+    ap.add_argument(
+        "--collision", choices=["snap", "studded", "solid"], default=None, help="Duplo collision model"
+    )
+    ap.add_argument(
+        "--realism",
+        default="ideal",
+        choices=["ideal", "realistic"],
+        help="camera/calibration error and backlash, as the expert experiences them (see realism.py)",
+    )
     ap.add_argument("--blocks", type=int, default=None, help="cubes task: number of cubes")
     ap.add_argument("--root", type=Path, default=None, help="local dataset dir (default: HF cache)")
     ap.add_argument("--cameras", nargs="+", default=["front", "wrist"])
@@ -132,9 +141,11 @@ def main(argv=None) -> int:
     }
     if args.blocks is not None:
         overrides["n_blocks"] = args.blocks
+    if args.collision is not None:
+        overrides["collision"] = args.collision
     scene = replace(TASKS[args.task], **overrides)
     logger.info("task %r: %s", args.task, scene.task_description)
-    env = SO101StackEnv(scene=scene, task=TaskConfig(), obs_type="pixels_agent_pos")
+    env = SO101StackEnv(scene=scene, task=TaskConfig(realism=args.realism), obs_type="pixels_agent_pos")
 
     root = Path(args.root) if args.root else None
     if args.overwrite and root and root.exists():

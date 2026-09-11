@@ -74,6 +74,7 @@ class PieceSpec:
     min_separation: float  # spawn spacing, centre to centre
     palette: tuple[tuple[str, str], ...]
     ldraw_part: str | None = None
+    stud_height: float = 0.0  # height of anything protruding above the body (Duplo studs)
 
     def rgba(self, color: str) -> str:
         for name, rgba in self.palette:
@@ -163,6 +164,28 @@ class DuploSpec(PieceSpec):
     # tube instead; rigid-body contact cannot reproduce a press fit, so the sim locates
     # studs with slightly deeper ribs and leaves the tube visual-only.
     rib_clearance: float = 0.0004
+    # "snap" collision model: the studs get a domed top -- a lead-in, so a brick set down
+    # a little off-centre is guided into place -- and the press fit is added as dry
+    # friction (see `SO101StackEnv._update_fit`): while the studs are engaged, in the last
+    # `fit_engage` of travel, sliding along the stack is resisted by up to `fit_force`, in
+    # either direction. That is the push needed to seat a brick and the clutch that then
+    # holds it. It is applied through a tendon between the two bricks, so MuJoCo's
+    # constraint solver handles it implicitly: an explicit velocity-dependent force on a
+    # 4.5 g body is ~300x too stiff for the time step, and it launched the bricks.
+    #
+    # Why a force law and not geometry: modelling the fit as rigid ribs that overlap the
+    # studs gives the right push and pull-off forces when the brick is exactly square,
+    # but any misalignment adds tenths of a millimetre of overlap, rigid contact turns
+    # that into enormous force, and a brick 3 deg off or 1 mm off-centre jams instead of
+    # seating. Real plastic flexes. The force values are plausible, not measured on
+    # real Duplo.
+    # Measured in the sim with near-hard friction (scene.py): a brick set on the studs
+    # stops ~1.2 mm short of seated, a 3 N push seats it, and it then takes ~4 N to pull
+    # off; creep under its own weight is ~0.003 mm/s.
+    fit_force: float = 3.0  # N
+    fit_engage: float = 0.0020  # m of stud travel over which the fit acts
+    fit_velocity: float = 0.002  # m/s; smooths the friction law around zero velocity
+    stud_cap: float = 0.0012  # height of the domed top of each stud
 
     def asset_xml(self, meshdir: Path) -> str:
         from .ldraw import ensure_part_mesh
@@ -180,14 +203,16 @@ class DuploSpec(PieceSpec):
             f'contype="0" conaffinity="0" group="2" mass="0"/>'
         ]
 
+        # Centre site: the anchor for the press-fit tendons (see scene.build_scene_xml).
+        parts.append(f'<site name="{name}_c" size="0.001" group="5"/>')
         if collision == "solid":
             parts.append(
                 f'<geom name="{name}_body" type="box" size="{_f(DUPLO_W / 2, DUPLO_W / 2, half)}" {col}/>'
             )
-        elif collision == "studded":
-            parts += self._studded_geoms(name, col)
+        elif collision in ("studded", "snap"):
+            parts += self._studded_geoms(name, col, snap=collision == "snap")
         else:
-            raise ValueError(f"unknown collision model {collision!r}; use 'studded' or 'solid'")
+            raise ValueError(f"unknown collision model {collision!r}; use 'snap', 'studded' or 'solid'")
 
         return f"""
         <body name="block_{name}" pos="0 0 {half:.4f}">
@@ -196,7 +221,7 @@ class DuploSpec(PieceSpec):
             {chr(10).join("            " + p for p in parts)}
         </body>"""
 
-    def _studded_geoms(self, name: str, col: str) -> list[str]:
+    def _studded_geoms(self, name: str, col: str, snap: bool = False) -> list[str]:
         half_w, half_h, t = DUPLO_W / 2, self.height / 2, DUPLO_WALL
         cavity_top = half_h - t  # underside of the top plate
         wall_half_h = (cavity_top + half_h) / 2  # walls run from the bottom to the plate
@@ -242,12 +267,26 @@ class DuploSpec(PieceSpec):
                 )
                 k += 1
 
-        # Studs.
+        # Studs. With `snap`, a cylinder topped by a flattened ellipsoid: the same height,
+        # but the rim is rounded off, so an edge landing on it slides toward the centre.
         for i, (sx, sy) in enumerate(((1, 1), (1, -1), (-1, 1), (-1, -1))):
-            g.append(
-                f'<geom name="{name}_stud{i}" type="cylinder" size="{_f(DUPLO_STUD_R, DUPLO_STUD_H / 2)}" '
-                f'pos="{_f(sx * DUPLO_STUD_AT, sy * DUPLO_STUD_AT, half_h + DUPLO_STUD_H / 2)}" {col}/>'
-            )
+            x, y = sx * DUPLO_STUD_AT, sy * DUPLO_STUD_AT
+            if snap:
+                body_h = DUPLO_STUD_H - self.stud_cap
+                g.append(
+                    f'<geom name="{name}_stud{i}" type="cylinder" size="{_f(DUPLO_STUD_R, body_h / 2)}" '
+                    f'pos="{_f(x, y, half_h + body_h / 2)}" {col}/>'
+                )
+                g.append(
+                    f'<geom name="{name}_cap{i}" type="ellipsoid" '
+                    f'size="{_f(DUPLO_STUD_R, DUPLO_STUD_R, self.stud_cap)}" '
+                    f'pos="{_f(x, y, half_h + body_h)}" {col}/>'
+                )
+            else:
+                g.append(
+                    f'<geom name="{name}_stud{i}" type="cylinder" size="{_f(DUPLO_STUD_R, DUPLO_STUD_H / 2)}" '
+                    f'pos="{_f(x, y, half_h + DUPLO_STUD_H / 2)}" {col}/>'
+                )
         return g
 
 
@@ -261,13 +300,17 @@ def duplo_2x2() -> DuploSpec:
         # rib clearance. The z tolerance must sit well under the 4.4 mm stud height, so a
         # brick perched on top of the studs is not scored as seated.
         xy_tol=0.003,
-        z_tol=0.0015,
+        # With the snap fit there is also a "partly on" state: a brick that has been set
+        # down but not pushed home is held ~1.2-1.8 mm up by the fit. Seated has to mean
+        # pushed home, so the tolerance sits well below that (1.5 mm counted those).
+        z_tol=0.0005,
         yaw_tol=float(np.radians(5.0)),
         align_yaw=True,
         # The jaws open ~42 mm around a 32 mm brick; neighbours must clear the fingers.
         min_separation=0.080,
         palette=DUPLO_PALETTE,
         ldraw_part="3437",
+        stud_height=DUPLO_STUD_H,
     )
 
 

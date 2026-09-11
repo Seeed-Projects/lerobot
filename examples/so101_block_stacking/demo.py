@@ -78,7 +78,7 @@ def park(env: SO101StackEnv, grab=None) -> list[np.ndarray]:
     Without this the last frames show the gripper still hovering over the stack and
     hiding it, and the final verdict is taken with a jaw a millimetre from the top block.
     """
-    start = env.data.ctrl.copy()
+    start = env.data.ctrl.copy() - env.joint_offset  # back to encoder units
     goal = PARK_QPOS.copy()
     goal[[0, 4]] = start[[0, 4]]
     frames = []
@@ -159,7 +159,15 @@ def main(argv=None) -> int:
     ap.add_argument("--task", default="cubes", choices=sorted(TASKS), help="named task preset")
     ap.add_argument("--blocks", type=int, default=None, help="cubes task: number of cubes")
     ap.add_argument("--block-size", type=float, default=None, help="cubes task: cube edge, metres")
-    ap.add_argument("--collision", choices=["studded", "solid"], default=None, help="Duplo collision model")
+    ap.add_argument(
+        "--collision", choices=["snap", "studded", "solid"], default=None, help="Duplo collision model"
+    )
+    ap.add_argument(
+        "--realism",
+        default="ideal",
+        choices=["ideal", "realistic"],
+        help="controller's camera/calibration error and arm backlash (see realism.py)",
+    )
     ap.add_argument("--camera", default="front", choices=["front", "side", "top", "wrist", "closeup"])
     ap.add_argument("--video", type=Path, default=None, help="write an mp4 here")
     ap.add_argument("--gif", type=Path, default=None, help="write a gif here")
@@ -175,7 +183,9 @@ def main(argv=None) -> int:
     if args.collision is not None:
         overrides["collision"] = args.collision
     scene = replace(TASKS[args.task], **overrides)
-    task = TaskConfig(render_camera="front" if args.camera == "closeup" else args.camera)
+    task = TaskConfig(
+        render_camera="front" if args.camera == "closeup" else args.camera, realism=args.realism
+    )
 
     if args.viewer:
         return _run_viewer(scene, task, args.seed)
