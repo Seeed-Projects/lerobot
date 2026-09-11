@@ -155,37 +155,60 @@ DUPLO_WALL = 4 * LDU  # 1.6 mm
 DUPLO_STUD_R = 12 * LDU  # 4.8 mm
 DUPLO_STUD_H = 11 * LDU  # 4.4 mm
 DUPLO_STUD_AT = 20 * LDU  # 8.0 mm from the centre, both axes
+TUBE_LIFT = 4 * LDU  # 1.6 mm: the centre tube stops this far above the bottom edge
 
 
 @dataclass(frozen=True)
 class DuploSpec(PieceSpec):
-    # Radial gap between a stud and the rib that locates it, in the *simulated* brick.
-    # The real brick leaves 0.8 mm here and grips with an interference fit on the centre
-    # tube instead; rigid-body contact cannot reproduce a press fit, so the sim locates
-    # studs with slightly deeper ribs and leaves the tube visual-only.
+    # Radial gap between a stud and the rib beside it. In LDraw 3437 the ribs touch the
+    # studs (they run from 32 to 36 LDU off centre; the studs reach 32): with the centre
+    # tube they locate a seated brick in x, y and yaw. "snap" keeps a 0.1 mm gap so the
+    # contacts do not chatter; "studded", which has no tube, uses 0.4 mm.
     rib_clearance: float = 0.0004
-    # "snap" collision model: the studs get a domed top -- a lead-in, so a brick set down
-    # a little off-centre is guided into place -- and the press fit is added as dry
-    # friction (see `SO101StackEnv._update_fit`): while the studs are engaged, in the last
-    # `fit_engage` of travel, sliding along the stack is resisted by up to `fit_force`, in
-    # either direction. That is the push needed to seat a brick and the clutch that then
-    # holds it. It is applied through a tendon between the two bricks, so MuJoCo's
-    # constraint solver handles it implicitly: an explicit velocity-dependent force on a
-    # 4.5 g body is ~300x too stiff for the time step, and it launched the bricks.
+    snap_rib_clearance: float = 0.0001
+    # Friction of a brick's surfaces. MuJoCo uses the larger of the two geoms' values, so
+    # this is brick-on-brick (ABS on ABS, 0.2 as in BrickSim); the gripper pads (1.6)
+    # and the table (1.0) set their own. At 0.45 the stud rims guided a brick in from
+    # 1.2 mm off centre when pushed; at 0.2, from 1.6 mm.
+    brick_friction: float = 0.2
+    # How a real Duplo brick holds ("snap" collision model). Underneath, a hollow centre
+    # tube (LDraw stud8) starts 1.6 mm above the bottom edge and is pinched by the four
+    # hollow studs of the brick below. Tube and studs overlap by about a tenth of a
+    # millimetre, so pushing the tube between them makes the studs and the tube flex; the
+    # flex presses them together, and friction on that pressure is the clutch. So a brick
+    # set on another sinks freely only until the tube meets the stud tops -- it then sits
+    # ~2.8 mm up, loose, until pushed -- and it takes the clutch force to push it the rest
+    # of the way down, and the same force to pull it off again.
     #
-    # Why a force law and not geometry: modelling the fit as rigid ribs that overlap the
-    # studs gives the right push and pull-off forces when the brick is exactly square,
-    # but any misalignment adds tenths of a millimetre of overlap, rigid contact turns
-    # that into enormous force, and a brick 3 deg off or 1 mm off-centre jams instead of
-    # seating. Real plastic flexes. The force values are plausible, not measured on
-    # real Duplo.
-    # Measured in the sim with near-hard friction (scene.py): a brick set on the studs
-    # stops ~1.2 mm short of seated, a 3 N push seats it, and it then takes ~4 N to pull
-    # off; creep under its own weight is ~0.003 mm/s.
-    fit_force: float = 3.0  # N
-    fit_engage: float = 0.0020  # m of stud travel over which the fit acts
-    fit_velocity: float = 0.002  # m/s; smooths the friction law around zero velocity
-    stud_cap: float = 0.0012  # height of the domed top of each stud
+    # The flex itself cannot be simulated at this time step: a 4.5 g brick on a fit that
+    # stiff rings at ~1 kHz, faster than the 600 Hz physics, and a compliant contact that
+    # stiff falls straight through. So the geometry is real (tube, studs, ribs; the tube
+    # sits `tube_clearance` inside the studs and centres the brick), and the grip the flex
+    # produces is applied as dry friction between the two bricks (`SO101StackEnv._update_fit`):
+    # zero until the tube reaches the stud tops, rising over `fit_lead_in` as the tube
+    # rides over the rounded stud rims and spreads them, then `fit_force` all the way down.
+    # It acts through a tendon between the brick centres, which MuJoCo's solver handles
+    # implicitly (an explicit force on a body this light was ~300x too stiff).
+    # Measured in the sim: a brick let go just above the studs sits ~2.1 mm up (the
+    # friction constraint cannot be stiffer than two physics steps, so a falling brick
+    # slips ~0.7 mm past where the tube meets the studs before it grips); ~3.5 N pushes
+    # it home; pulling it off takes ~3.6 N; creep under its own weight is ~0.003 mm/s.
+    #
+    # fit_force: the physics papers put LEGO's per-contact friction limit at 0.7-1 N
+    # (BrickSim: mu 0.2, mu*F0 0.7 N; StableLego: T 0.98 N); a Duplo 2x2 has four
+    # tube-stud contacts. That is an estimate for Duplo, not a measurement.
+    fit_force: float = 3.5  # N
+    fit_lead_in: float = 0.0005  # m
+    tube_clearance: float = 0.00005  # m, radial; keeps the tube's contacts from chattering
+    # Rounded rim on each stud top. Real Duplo studs are only slightly rounded; with this
+    # a brick set down up to ~1.6 mm off centre is guided in by the push, and one ~2.5 mm
+    # off sits on top of the studs instead (a 1.2 mm dome seated even that, too kindly).
+    stud_cap: float = 0.0005
+
+    @property
+    def fit_start(self) -> float:
+        """Height above seated at which the centre tube meets the stud tops."""
+        return DUPLO_STUD_H - TUBE_LIFT
 
     def asset_xml(self, meshdir: Path) -> str:
         from .ldraw import ensure_part_mesh
@@ -196,7 +219,7 @@ class DuploSpec(PieceSpec):
     def body_xml(self, name: str, color: str, collision: str) -> str:
         rgba = self.rgba(color)
         half = self.height / 2.0
-        mat = 'condim="4" friction="0.45 0.02 0.0002" solimp="0.95 0.99 0.001" solref="0.004 1"'
+        mat = f'condim="4" friction="{self.brick_friction} 0.02 0.0002" solimp="0.95 0.99 0.001" solref="0.004 1"'
         col = f'group="3" rgba="{rgba}" {mat}'
         parts = [
             f'<geom name="{name}_visual" type="mesh" mesh="ldraw_{self.ldraw_part}" rgba="{rgba}" '
@@ -246,7 +269,7 @@ class DuploSpec(PieceSpec):
         # Ribs: one on each wall beside each stud row. Together they box every stud in
         # from the outside, which locks a seated brick in x, y and yaw.
         stud_outer = DUPLO_STUD_AT + DUPLO_STUD_R  # 12.8 mm from the centre
-        rib_face = stud_outer + self.rib_clearance
+        rib_face = stud_outer + (self.snap_rib_clearance if snap else self.rib_clearance)
         rib_half_t = (inner - rib_face) / 2
         rib_c = rib_face + rib_half_t
         rib_half_len = 0.0010
@@ -256,6 +279,19 @@ class DuploSpec(PieceSpec):
         k = 0
         for along in (-DUPLO_STUD_AT, DUPLO_STUD_AT):
             for sign in (-1, 1):
+                if snap:
+                    # Round-ended ribs: a vertical capsule whose side is the rib face. The
+                    # rounded bottom is the rib's lead-in, like the moulded taper on a real
+                    # one; a square-ended rib box catches on the stud rims.
+                    r = min(rib_half_t, 0.0006)
+                    c = rib_face + r
+                    cap = f'type="capsule" size="{_f(r, rib_half_h - r)}"'
+                    g.append(f'<geom name="{name}_rib{k}" {cap} pos="{_f(sign * c, along, rib_zc)}" {col}/>')
+                    g.append(
+                        f'<geom name="{name}_rib{k + 1}" {cap} pos="{_f(along, sign * c, rib_zc)}" {col}/>'
+                    )
+                    k += 2
+                    continue
                 g.append(
                     f'<geom name="{name}_rib{k}" type="box" size="{_f(rib_half_t, rib_half_len, rib_half_h)}" '
                     f'pos="{_f(sign * rib_c, along, rib_zc)}" {col}/>'
@@ -267,6 +303,16 @@ class DuploSpec(PieceSpec):
                 )
                 k += 1
 
+        if snap:
+            # Centre tube (LDraw stud8), from the top plate down to TUBE_LIFT above the
+            # bottom edge, just inside the four studs' inner faces.
+            gap = np.hypot(DUPLO_STUD_AT, DUPLO_STUD_AT) - DUPLO_STUD_R
+            tube_bottom = -half_h + TUBE_LIFT
+            tube_half = (cavity_top - tube_bottom) / 2
+            g.append(
+                f'<geom name="{name}_tube" type="cylinder" size="{_f(gap - self.tube_clearance, tube_half)}" '
+                f'pos="{_f(0, 0, tube_bottom + tube_half)}" {col}/>'
+            )
         # Studs. With `snap`, a cylinder topped by a flattened ellipsoid: the same height,
         # but the rim is rounded off, so an edge landing on it slides toward the centre.
         for i, (sx, sy) in enumerate(((1, 1), (1, -1), (-1, 1), (-1, -1))):

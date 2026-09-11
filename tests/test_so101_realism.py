@@ -86,6 +86,30 @@ def test_camera_bias_cancels_in_relative_looks():
         env.close()
 
 
+def test_the_arm_feels_a_push_on_its_fingertips():
+    """The expert's sense of touch: servo loads mapped through the Jacobian to a force."""
+    env = _env(realism="ideal")
+    try:
+        env.reset(seed=0)
+        ex = env.make_expert()
+        m, d = env.model, env.data
+        hold = d.ctrl.copy()
+        for _ in range(60):
+            env.step(hold)
+        ex._load_base = np.asarray(env.world_state().effort[:5], float).copy()
+        body = m.site_bodyid[env._site]
+        for _ in range(60):
+            d.qfrc_applied[:] = 0
+            mujoco.mj_applyFT(
+                m, d, np.array([0.0, 0.0, 5.0]), np.zeros(3), d.site_xpos[env._site], body, d.qfrc_applied
+            )
+            env.step(hold)
+        felt = ex._tool_force(env.world_state())
+        assert abs(felt[2] - 5.0) < 1.0, f"felt {felt} for a 5 N push up"
+    finally:
+        env.close()
+
+
 def test_backlash_joints_are_present_and_bounded():
     env = _env()
     try:
@@ -115,9 +139,13 @@ def _set_down(env, pull=0.0, push=0.0, seated=False):
         d.qvel[env._block_dof[i] : env._block_dof[i] + 6] = 0
     mujoco.mj_forward(m, d)
     yb, bb = env._block_bodies[yellow], env._block_bodies[blue]
+    vz = env._block_dof[yellow] + 2
     for k in range(1500):
         active = 300 <= k < 900
-        d.xfrc_applied[yb, 2] = (pull - push) if active else 0.0
+        # Pressed like a servo would: the force, but no faster than 20 mm/s (a constant
+        # force on a free 4.5 g brick flings it into the one below once the fit gives).
+        pressing = active and push and d.qvel[vz] > -0.02
+        d.xfrc_applied[yb, 2] = pull if active and pull else (-push if pressing else 0.0)
         d.xfrc_applied[bb, 2] = -30.0 if (active and pull) else 0.0
         env._physics_step()
     return d.xpos[yb][2] - d.xpos[bb][2] - h
@@ -127,7 +155,8 @@ def test_snap_brick_does_not_seat_under_its_own_weight():
     env = _env(realism="ideal")
     try:
         up = _set_down(env)
-        assert 0.0008 < up < 0.0025, f"a brick set on the studs should rest partly on, got {up * 1000:.2f} mm"
+        # It sinks freely until its centre tube meets the stud tops, then sits there loose.
+        assert 0.0015 < up < 0.0030, f"a brick set on the studs should sit up on them, got {up * 1000:.2f} mm"
     finally:
         env.close()
 
@@ -135,7 +164,8 @@ def test_snap_brick_does_not_seat_under_its_own_weight():
 def test_snap_brick_seats_with_a_push_and_then_holds():
     env = _env(realism="ideal")
     try:
-        assert abs(_set_down(env, push=4.0)) < 0.0005, "a 4 N push should seat it"
+        assert _set_down(env, push=2.5) > 0.0015, "2.5 N is less than the clutch; it should not go in"
+        assert abs(_set_down(env, push=5.0)) < 0.0005, "a 5 N push should seat it"
         assert abs(_set_down(env, seated=True, pull=1.5)) < 0.0005, "a seated brick should hold against 1.5 N"
     finally:
         env.close()
@@ -160,3 +190,23 @@ def test_press_strategy_with_perfect_information(seed):
         assert env.settle_and_score()[1]
     finally:
         env.close()
+
+
+def test_an_episode_does_not_depend_on_the_one_before():
+    """Same seed, same result, whatever ran before it in the same env.
+
+    Two things once leaked across `reset`: the press-fit friction (it lives on the model)
+    and MuJoCo solver scratch. In a contact-rich episode either one alone changed the
+    outcome of the next.
+    """
+    from examples.so101_block_stacking.demo import rollout
+
+    fresh, used = _env(), _env()
+    try:
+        rollout(used, 1, collect_frames=None, verbose=False)
+        rollout(fresh, 2, collect_frames=None, verbose=False)
+        rollout(used, 2, collect_frames=None, verbose=False)
+        np.testing.assert_array_equal(fresh.data.qpos, used.data.qpos)
+    finally:
+        fresh.close()
+        used.close()

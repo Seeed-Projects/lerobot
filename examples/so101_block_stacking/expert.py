@@ -58,6 +58,7 @@ class WorldState:
     site_pos: np.ndarray  # grasp-site position, world
     block_pos: np.ndarray  # (n_blocks, 3) centres, world
     block_yaw: np.ndarray  # (n_blocks,) yaw about z
+    effort: np.ndarray | None = None  # (6,) servo loads, N*m (Present_Load on the real arm)
 
 
 @dataclass
@@ -79,6 +80,18 @@ class Waypoint:
     measure_align: bool = False
     # Spiral-search radius while pressing (0 = plain move). See ExpertConfig.press_steps.
     search_radius: float = 0.0
+    # Move down slowly until the arm feels contact, then stop. See ExpertConfig.touch_speed.
+    until_contact: bool = False
+    # Set on the slide that drags a released brick over the one below: look again, and
+    # slide once more if it is still off.
+    measure_slide: bool = False
+    # Set on the ease-off after a push: look whether the brick went home; push again if not.
+    measure_seat: bool = False
+    # Tool speed limit for this move (m/s); 0 = ExpertConfig.max_cart_speed.
+    max_speed: float = 0.0
+    # Push down with this force (N, felt through the servo loads) instead of going to
+    # `pos`; `pos` is then only the lowest the tool may go.
+    push_force: float = 0.0
 
 
 @dataclass
@@ -116,15 +129,59 @@ class ExpertConfig:
     grip_steps: int = 14  # hold while the jaws close and load up
     place_settle: int = 20  # let the block come to rest before opening the jaws
     stall_timeout: int = 260  # control steps before a waypoint is abandoned
+    # If the block did not come up with the jaws (knocked aside on the way down, or
+    # squeezed out on the lift), look again and pick it up again, this many times.
+    # Without this the expert went on to "align" an empty gripper.
+    grasp_retries: int = 2
     # Press placement (snap-fit bricks): set the brick down on the studs, let go, and push
     # it home with the nearly closed jaws. With real position error this is how it has to
     # be done -- lowering it straight into its seat while clamped only works if the arm
     # knows exactly where both bricks are, and a stiff arm holding a brick a couple of mm
     # off jams it; released, the brick is free to follow the domed studs into place.
     press_hover: float = 0.001  # let go this far above the stud tops
-    press_depth: float = 0.003  # drive the fingertips this far below the seated stud tops
     press_gap: float = 0.004  # jaws nearly closed while pressing
     press_settle: int = 25  # control steps to hold the push
+    # A released brick sits loose on the studs (a real one sits ~2-3 mm up until pushed),
+    # and is often a millimetre or two off: letting go and backing away both nudge it.
+    # So the jaws are brought down onto it until the arm *feels* it -- the servos stop
+    # following the command -- which needs no absolute height, so camera bias and
+    # calibration error do not matter. Then, holding it down lightly, the brick is slid
+    # over the one below by the offset the camera sees between them (relative again),
+    # checked, and pushed home, measured down from where the jaws touched.
+    # A brick close enough for the stud rims to guide it goes home during the touch
+    # itself (the fit gives at ~3.5 N, before the arm notices the contact); the slide is
+    # for one that jams on the rims.
+    touch_speed: float = 0.01  # m/s while feeling for the brick
+    touch_reach: float = 0.008  # m: give up feeling this far below the expected top
+    # Contact is felt through the servo loads: the push on the tool, from the change in
+    # joint torques since free air mapped through the arm's Jacobian. Encoders alone are
+    # a poor sense of touch -- they read the motor side of the gearing, so backlash and
+    # the stiff servos hide contact until the arm pushes 20 N or more, and a press that
+    # hard left the fingertips wedged in the studs and the brick came away with them.
+    touch_force: float = 2.5  # N felt: below the ~3.5 N fit, so a loose brick is felt before it moves
+    press_force: float = 8.0  # N to push with: comfortably over the fit
+    hold_force: float = 2.0  # N to hold the brick down with while looking at it and sliding it
+    # Moving over the loose brick to press it, the jaws also turn and close. At full speed
+    # the arm sagged ~9 mm below its path doing that, and with calibration error already
+    # putting it lower than it thinks, a pad clipped the brick and threw it off the stack.
+    press_approach_speed: float = 0.04  # m/s
+    press_hold_steps: int = 6  # the force must hold this many steps running to count
+    felt_smoothing: float = 0.5  # weight of each new load reading in the running average
+    # After a push, a look: still this far above seated (m) and it is pushed again, harder.
+    # The scoring calls 0.5 mm seated; a relative look averaged over `seat_samples` is good
+    # to ~0.3 mm, so the check errs toward pushing again (harmless on a seated brick).
+    seat_check_tol: float = 0.00025
+    seat_samples: int = 24
+    press_retries: int = 2
+    press_rate: float = 0.008  # m/s the push advances while the felt force is below target
+    contact_lag: float = 0.0008  # m; fallback when no load readings are available
+    touch_push: float = 0.0012  # m past the touch point while looking and sliding: a light hold-down
+    slide_tol: float = 0.0006  # m: good enough to push
+    slide_max_rounds: int = 3
+    seated_tol: float = 0.0006  # m: a brick this close to seated is not slid
+    # The push never goes further than this past where the brick will be seated, measured
+    # from where the jaws met it (without load readings, the whole push is this move).
+    press_depth: float = 0.003
     # Pressing a brick that is a fraction of a mm off jams it: the wall ribs rest on the
     # stud domes, and the high-friction fingertips pin it sideways so the domes cannot
     # guide it in -- it sticks ~1 mm up however hard it is pushed (27 N measured). So the
@@ -132,7 +189,10 @@ class ExpertConfig:
     # pushing down while circling outward, and the brick drops in where the studs are.
     press_steps: int = 90  # control steps of spiral pressing (3 s)
     press_turns: float = 3.0
-    press_search_radius: float = 0.0015  # m
+    # 0: the slide now lines the brick up, and circling while pushing down loads the
+    # fingertips sideways against the studs -- then lifting away can pull the brick
+    # back off (seen at ~35 N sideways).
+    press_search_radius: float = 0.0  # m
     # Before letting go of a brick to press, line it up with the one below by looking at
     # the two *relative to each other* -- which cancels the camera's bias and the arm's
     # calibration error, since it measures the result instead of trusting the command.
@@ -171,6 +231,16 @@ class StackingExpert:
         self._grip_depth = 0.0
         self._align_samples: list[tuple] = []
         self._align_round = 0
+        self._slide_round = 0
+        self._free_lag = 0.0
+        self._retries = 0
+        self._replan = False
+        self._load_base: np.ndarray | None = None
+        self._felt: np.ndarray | None = None  # running average of the felt force
+        self._pushing = 0  # consecutive control steps the press has been at its force
+        self._press_round = 0
+        self._press_rel = np.zeros(3)
+        self._contact_z = 0.0
         self.align_log: list[float] = []  # lateral error (m) seen at each alignment check
         self.cfg = cfg or ExpertConfig()
         self._order: list[int] = []
@@ -342,12 +412,43 @@ class StackingExpert:
                 at(set_down, release_gap, jaw=place_axis, settle=cfg.grip_steps, label=f"release[{bi}]"),
                 at(back, release_gap, jaw=place_axis, settle=cfg.settle_steps, label=f"backoff[{bi}]"),
                 at(up, open_gap, jaw=place_axis, measure_press=True, label=f"raise[{bi}]"),
-                # Positions filled in by _apply_press_measurement, once the brick has landed.
-                at(up, cfg.press_gap, jaw=place_axis, label=f"pressover[{bi}]"),
+                # Positions filled in by _apply_press_measurement once the brick has
+                # landed, and by the touch once the jaws have found it.
                 at(
-                    up, cfg.press_gap, jaw=place_axis, tol=0.05, settle=cfg.press_settle, label=f"press[{bi}]"
+                    up,
+                    cfg.press_gap,
+                    jaw=place_axis,
+                    max_speed=cfg.press_approach_speed,
+                    label=f"pressover[{bi}]",
                 ),
+                at(up, cfg.press_gap, jaw=place_axis, until_contact=True, settle=2, label=f"touch[{bi}]"),
+                # Holding it down lightly: look, and slide it over if it is off and jammed.
+                at(
+                    up,
+                    cfg.press_gap,
+                    jaw=place_axis,
+                    tol=0.05,
+                    measure_slide=True,
+                    push_force=cfg.hold_force,
+                    label=f"slide[{bi}]",
+                ),
+                at(
+                    up,
+                    cfg.press_gap,
+                    jaw=place_axis,
+                    tol=0.05,
+                    settle=cfg.press_settle,
+                    push_force=cfg.press_force,
+                    label=f"press[{bi}]",
+                ),
+                # Ease off to where the jaws first touched before lifting away, so they
+                # leave the brick without dragging on it.
+                at(up, cfg.press_gap, jaw=place_axis, tol=0.05, measure_seat=True, label=f"unload[{bi}]"),
                 at(up, cfg.press_gap, jaw=place_axis, label=f"pressup[{bi}]"),
+                # Open up before anything else moves. Finishing right over the stack with
+                # the jaws shut, the next joint-space move (parking the arm) dipped them back
+                # onto the brick and carried it off.
+                at(up, open_gap, jaw=place_axis, label=f"retreat[{bi}]"),
             ]
         else:
             tail = [
@@ -375,12 +476,16 @@ class StackingExpert:
             tail[0].measure_align = True
             tail[0].settle = cfg.align_samples
             for wp in tail:  # aim the push from averaged looks too, not a single one
-                if wp.measure_press:
+                if wp.measure_press or wp.measure_slide:
                     wp.settle = cfg.align_samples
+                if wp.measure_seat:
+                    wp.settle = cfg.seat_samples
                 if wp.label.startswith("press["):
                     wp.search_radius = cfg.press_search_radius
             self.align_log = []
             self._align_round = 0
+            self._slide_round = 0
+            self._press_round = 0
         return [
             # Rise in place first, so the very first lateral move also starts high.
             at([state.site_pos[0], state.site_pos[1], travel_z], open_gap, label=f"rise[{bi}]"),
@@ -484,33 +589,111 @@ class StackingExpert:
         ]
 
     def _apply_press_measurement(self, state: WorldState):
-        """Aim the push at where the released brick actually landed.
+        """Plan the touch onto the released brick, from averaged looks at where it landed.
 
-        After letting go, the brick sits on the studs somewhere near its slot -- the
-        domes have started to guide it, but it has not been pushed home. Look at it
-        again and press straight down on its centre, driving the fingertips a few mm
-        below where the stud tops will be once it is seated.
+        Only the approach is aimed from absolute camera positions (bias and calibration
+        error included: a couple of mm, harmless on a 32 mm brick). Everything after the
+        touch is relative -- the slide from the brick-to-brick offset, the push from the
+        height at which the jaws met it.
         """
-        bi = self._order[self._level]
-        below = self._order[self._level - 1]
-        if self._align_samples:  # averaged over the looks taken while pausing above it
+        cfg = self.cfg
+        if self._align_samples:
+            rel = np.mean([smp[0] for smp in self._align_samples], axis=0)
             seen = np.mean([smp[3] for smp in self._align_samples], axis=0)
-            support = np.mean([smp[4] for smp in self._align_samples], axis=0)
         else:
+            bi, below = self._order[self._level], self._order[self._level - 1]
             seen = np.asarray(state.block_pos[bi], float)
-            support = np.asarray(state.block_pos[below], float)
-        axis = self._wps[self._idx].jaw_axis
-        angle = self.ik.gripper_angle_for_gap(self.cfg.press_gap, self._grip_depth)
+            rel = seen - np.asarray(state.block_pos[below], float)
+        self._press_rel = rel
+        # Press with the jaws turned 45 deg to the brick. The fixed pad is 7.2 mm thick and
+        # the channels between the studs are 6.4 mm wide: square to the brick, a press
+        # landing a millimetre off wedged the pad into a channel, and the brick left the
+        # stack stuck to it. Turned 45 deg the channels cross the pad's faces, so it can
+        # only rest on the stud tops. Whichever of +-45 deg needs less wrist roll.
+        placed = np.asarray(self._wps[self._idx].jaw_axis, float)
+        q_here = self._q_cmd[:5]
+
+        def roll_change(a: np.ndarray) -> float:
+            yaw = float(np.arctan2(a[1], a[0]))
+            return abs(self.ik.roll_for_yaw(q_here, yaw, near=self._roll_cmd, clamp=True) - self._roll_cmd)
+
+        axis = min((_rot_z(np.pi / 4, placed), _rot_z(-np.pi / 4, placed)), key=roll_change)
+        for wp in self._wps[self._idx + 1 :]:
+            if wp.label.startswith(("pressover", "touch", "slide", "press[", "unload", "pressup", "retreat")):
+                wp.jaw_axis = axis
+        angle = self.ik.gripper_angle_for_gap(cfg.press_gap, self._grip_depth)
         _, centre = self.ik.jaw_opening(angle, self._grip_depth)
-        stud_tops_seated = support[2] + 1.5 * self.block_height + self.stud_height
         xy = seen[:2] - centre * axis[:2]
-        press_z = stud_tops_seated + self.ik.pad_depth(angle) - self.cfg.press_depth
+        top = seen[2] + self.block_height / 2 + self.stud_height  # its stud tops, as seen
+        touch_z = top + self.ik.pad_depth(angle) - cfg.touch_reach
         travel_z = self._wps[self._idx].pos[2]
         for wp in self._wps[self._idx + 1 :]:
-            if wp.label.startswith("press["):
-                wp.pos = np.array([xy[0], xy[1], press_z])
-            elif wp.label.startswith(("pressover", "pressup")):
+            if wp.label.startswith("touch"):
+                wp.pos = np.array([xy[0], xy[1], touch_z])
+            elif wp.label.startswith(("pressover", "slide", "press[", "pressup", "retreat")):
                 wp.pos = np.array([xy[0], xy[1], travel_z])
+
+    def _apply_touch(self, contact_z: float):
+        """The jaws are on the brick: hold it down lightly here and look at it."""
+        cfg = self.cfg
+        xy = self._cart[:2]
+        self._contact_z = contact_z
+        for wp in self._wps[self._idx + 1 :]:
+            if wp.label.startswith("slide"):
+                wp.pos = np.array([xy[0], xy[1], contact_z - cfg.touch_push])
+            elif wp.label.startswith("press["):
+                wp.pos = np.array([xy[0], xy[1], contact_z - cfg.press_depth])
+            elif wp.label.startswith("unload"):
+                wp.pos = np.array([xy[0], xy[1], contact_z])
+            elif wp.label.startswith(("pressup", "retreat")):
+                wp.pos = np.array([xy[0], xy[1], wp.pos[2]])
+
+    def _apply_slide(self):
+        """Look at the held-down brick: slide it over if it is jammed off-centre, and aim the push.
+
+        Both from averaged *relative* looks (this brick minus the one below): how far off
+        it is sideways, and how far above seated it still sits.
+        """
+        cfg = self.cfg
+        if not self._align_samples:
+            return
+        rel = np.mean([smp[0] for smp in self._align_samples], axis=0)
+        err, perch = rel[:2], max(float(rel[2]) - self.block_height, 0.0)
+        self.align_log.append(float(np.linalg.norm(err)))
+        here = self._wps[self._idx]
+        pos = np.asarray(here.pos, float)
+        slide = (
+            perch > cfg.seated_tol
+            and np.linalg.norm(err) > cfg.slide_tol
+            and self._slide_round < cfg.slide_max_rounds
+        )
+        if slide:
+            self._slide_round += 1
+            pos = pos - np.array([err[0], err[1], 0.0])
+        # The jaws sit on its top, so it has `perch` still to travel.
+        press_z = self._contact_z - perch - cfg.press_depth
+        for wp in self._wps[self._idx + 1 :]:
+            if wp.label.startswith("press["):
+                wp.pos = np.array([pos[0], pos[1], press_z])
+            elif wp.label.startswith("unload"):
+                wp.pos = np.array([pos[0], pos[1], self._contact_z - perch])
+            elif wp.label.startswith(("pressup", "retreat")):
+                wp.pos = np.array([pos[0], pos[1], wp.pos[2]])
+        if slide:
+            self._wps.insert(
+                self._idx + 1,
+                Waypoint(
+                    pos=pos,
+                    jaw_axis=here.jaw_axis,
+                    gripper_gap=here.gripper_gap,
+                    grip_depth=here.grip_depth,
+                    settle=cfg.align_samples,
+                    tol=here.tol,
+                    measure_slide=True,
+                    push_force=here.push_force,
+                    label=here.label,
+                ),
+            )
 
     def _apply_carry_measurement(self, state: WorldState):
         """Re-aim the place waypoints using where the block *actually* sits in the jaws.
@@ -524,6 +707,13 @@ class StackingExpert:
         then turns to line the block up with the one below.
         """
         bi = self._order[self._level]
+        if self._wps[self._idx].label.startswith("transit"):
+            # Up at travel height now: a block still near the table was not picked up.
+            lifted = float(state.block_pos[bi][2]) > self.block_height
+            if not lifted and self._retries < self.cfg.grasp_retries:
+                self._retries += 1
+                self._replan = True
+                return
         site_yaw_now = self._site_yaw(state.q)
         delta = np.asarray(state.block_pos[bi], float) - np.asarray(state.site_pos, float)
         self._carry_rel = _rot_z(-site_yaw_now, delta)
@@ -624,6 +814,24 @@ class StackingExpert:
 
         # --- Cartesian interpolation toward the waypoint ---------------------
         goal = wp.pos if wp.pos is not None else self._cart
+        felt = self._tool_force(state)
+        if felt is not None:  # one reading per step, averaged: single spikes are noise
+            k = cfg.felt_smoothing
+            self._felt = felt if self._felt is None else k * felt + (1.0 - k) * self._felt
+            felt = self._felt
+        if wp.push_force > 0 and felt is not None:
+            # Advance while the push is short of its force, back off if well over it; never
+            # below `pos`. A press is done once it has held the force for `settle` steps;
+            # a hold while sliding ends as a slide does, on reaching its xy.
+            if self._steps_on_wp == 0:
+                self._pushing = 0
+            z = self._cart[2]
+            if felt[2] < wp.push_force:
+                z -= cfg.press_rate * control_dt
+            elif felt[2] > 1.5 * wp.push_force:
+                z += cfg.press_rate * control_dt
+            goal = np.array([goal[0], goal[1], max(z, goal[2])])
+            self._pushing = self._pushing + 1 if felt[2] >= wp.push_force else 0
         if wp.search_radius > 0:  # spiral outward while pushing down
             frac = min(1.0, self._steps_on_wp / max(1, cfg.press_steps))
             ang = 2.0 * np.pi * cfg.press_turns * frac
@@ -631,7 +839,8 @@ class StackingExpert:
             goal = goal + np.array([r * np.cos(ang), r * np.sin(ang), 0.0])
         delta = goal - self._cart
         dist = float(np.linalg.norm(delta))
-        max_step = cfg.max_cart_speed * control_dt
+        speed = cfg.touch_speed if wp.until_contact else (wp.max_speed or cfg.max_cart_speed)
+        max_step = speed * control_dt
         if dist > max_step:
             self._cart = self._cart + delta * (max_step / dist)
         else:
@@ -668,11 +877,18 @@ class StackingExpert:
         tracking = np.max(np.abs(self._q_cmd[:5] - q_now[:5])) < wp.tol
         if wp.search_radius > 0:  # a search ends on its timer, not on reaching a point
             finished = self._steps_on_wp >= cfg.press_steps
+        elif wp.push_force > 0 and felt is not None and not wp.measure_slide:
+            bottomed = at_goal and abs(self._cart[2] - wp.pos[2]) < 1e-4
+            finished = (
+                self._pushing >= cfg.press_hold_steps or bottomed or self._steps_on_wp > cfg.stall_timeout
+            )
+        elif wp.until_contact:
+            finished = self._feel_contact(state, at_goal, felt) or self._steps_on_wp > cfg.stall_timeout
         else:
             finished = (at_goal and tracking) or self._steps_on_wp > cfg.stall_timeout
         if finished:
             self._hold += 1
-            if wp.measure_align or wp.measure_press:
+            if wp.measure_align or wp.measure_press or wp.measure_slide or wp.measure_seat:
                 self._align_samples.append(self._relative_look(state))
             if self._hold > wp.settle:
                 if wp.measure_carry:
@@ -683,8 +899,91 @@ class StackingExpert:
                     self._apply_press_measurement(state)
                 if wp.measure_align:
                     self._apply_align(state)
+                if wp.measure_slide:
+                    self._apply_slide()
+                if wp.measure_seat:
+                    self._apply_seat_check()
+                if self._replan:  # start this block over, from fresh looks
+                    self._replan = False
+                    self._wps, self._idx, self._hold, self._steps_on_wp = [], 0, 0, 0
+                    return self._q_cmd.copy()
                 self._advance()
         return self._q_cmd.copy()
+
+    def _feel_contact(self, state: WorldState, at_goal: bool, felt: np.ndarray | None) -> bool:
+        """While descending onto a brick: has the arm met it?
+
+        Contact shows as the tool falling behind its command: the servos keep being told
+        to go lower, the encoders say it has stopped. Measured against how far it trails
+        while still moving freely, so steady tracking lag does not count as contact.
+        """
+        lag = float(state.site_pos[2] - self._cart[2])
+        if self._steps_on_wp <= 6:
+            self._free_lag = lag  # still in free air: this is what trailing looks like
+            if state.effort is not None:
+                self._load_base = np.asarray(state.effort[:5], float).copy()
+                self._felt = None
+            return False
+        if felt is not None:
+            touched = felt[2] > self.cfg.touch_force
+            if not touched and felt[2] < 0.5 * self.cfg.touch_force:
+                # still free: follow the slow drift in gravity load as the arm descends
+                self._load_base = 0.8 * self._load_base + 0.2 * np.asarray(state.effort[:5], float)
+        else:
+            touched = lag - self._free_lag > self.cfg.contact_lag
+        if touched or at_goal:
+            contact_z = float(state.site_pos[2]) if touched else float(self._cart[2])
+            self._cart = np.array([self._cart[0], self._cart[1], contact_z - self.cfg.touch_push])
+            self._apply_touch(contact_z)
+        return touched or at_goal
+
+    def _apply_seat_check(self):
+        """After a push, eased off: did it go home? If not, push again, harder."""
+        cfg = self.cfg
+        if not self._align_samples:
+            return
+        rel = np.mean([smp[0] for smp in self._align_samples], axis=0)
+        perch = float(rel[2]) - self.block_height
+        if perch < cfg.seat_check_tol or self._press_round >= cfg.press_retries:
+            return
+        self._press_round += 1
+        here = self._wps[self._idx]
+        pos = np.asarray(here.pos, float)
+        common = {
+            "jaw_axis": here.jaw_axis,
+            "gripper_gap": here.gripper_gap,
+            "grip_depth": here.grip_depth,
+            "tol": here.tol,
+        }
+        self._wps[self._idx + 1 : self._idx + 1] = [
+            Waypoint(
+                pos=pos - np.array([0.0, 0.0, perch + cfg.press_depth]),
+                settle=cfg.press_settle,
+                push_force=cfg.press_force * (1.0 + 0.5 * self._press_round),
+                label=here.label.replace("unload", "press"),
+                **common,
+            ),
+            Waypoint(
+                pos=pos - np.array([0.0, 0.0, perch]),
+                settle=cfg.seat_samples,
+                measure_seat=True,
+                label=here.label,
+                **common,
+            ),
+        ]
+
+    def _tool_force(self, state: WorldState) -> np.ndarray | None:
+        """Force the world pushes on the tool with (N, world frame), felt through the loads.
+
+        Relative to the loads recorded in free air at the start of the touch, so gravity
+        and steady servo effort drop out. None before a touch, or without load readings.
+        """
+        if state.effort is None or self._load_base is None:
+            return None
+        d_tau = self._load_base - np.asarray(state.effort[:5], float)
+        jac = self.ik.site_jacobian(np.asarray(state.q[:5], float))
+        force, *_ = np.linalg.lstsq(jac.T, d_tau, rcond=None)
+        return force
 
     def _advance(self):
         self._idx += 1
@@ -692,6 +991,8 @@ class StackingExpert:
         self._steps_on_wp = 0
         if self._idx >= len(self._wps):
             self._level += 1
+            self._retries = 0
+            self._load_base = None
             self._wps = []
             self._idx = 0
             if self._level >= len(self._order):

@@ -186,9 +186,14 @@ SO-101 has none of that. `--realism realistic --collision snap` removes each sho
   (σ 0.5°). The controller's idea of where its gripper is comes from those readings.
 - **Backlash** — ±0.5° of free play in every arm joint (the upstream model defines this
   and never uses it), invisible to the encoders.
-- **A snap fit** — domed stud tops that guide a slightly-off brick into place, plus a
-  press fit: a brick set on the studs stops ~1.2 mm short of seated, takes ~3 N to push
-  home, and then holds against ~4 N. Placement is geometric; the press fit is dry friction
+- **A press fit, as Duplo actually holds** — under each brick a hollow centre tube starts
+  1.6 mm above the bottom edge and is pinched by the four hollow studs below, with about a
+  tenth of a millimetre of overlap. Set a brick down and it drops only until that tube
+  meets the stud tops, then sits there, loose, ~2 mm up. Pushing it home makes the studs
+  and tube flex, and friction on that flex is what resists: ~3.5 N to push it in, ~3.6 N
+  to pull it off. Slightly rounded stud rims guide a brick up to ~1.6 mm off centre in as
+  it is pushed; one further off just sits on top. The geometry is real; the flex is too
+  stiff to simulate at a 600 Hz step, so the grip it produces is applied as dry friction
   between the two bricks (see `DuploSpec.fit_force` for why it is not rigid interference).
 
 Every number in `realism.py` is an assumption meant to be in the right range for a hobby
@@ -196,26 +201,42 @@ arm with a calibrated camera, not a measurement of a particular robot. The force
 are plausible, not measured on real Duplo. Errors are seeded separately from the block
 layout, so a seed gives the same layout at every realism level.
 
-Under those errors the expert changes how it places a snap-fit brick: it sets the brick
-down just above the studs, lines it up against the brick below by *relative* camera looks
-(averaged, so the per-look noise falls; relative, so the camera's bias and the arm's
-calibration cancel; each correction approached from the same side, so backlash cannot
-swallow it), lets go, and presses it home with a small spiral search — the standard
-peg-in-hole move, because pressing straight down on a brick a fraction of a mm off just
-jams it on the stud domes.
+Under those errors the expert places a brick the way a person does — set it on, then
+push it in:
 
-Measured on seeds 0–49, scored as seated only when pushed fully home:
+1. **Set it down** just above the studs and line it up against the brick below by
+   *relative* camera looks: averaged, so per-look noise falls; relative, so the camera's
+   bias and the arm's calibration cancel; each correction approached from the same side,
+   so backlash cannot swallow it. Then let go. It drops until its tube meets the studs.
+2. **Feel for it.** Bring the nearly closed jaws down slowly until the arm feels the
+   brick through its servo loads (`Present_Load` on the real STS3215s, mapped through
+   the arm's Jacobian to a force at the fingertips). Contact registers at ~2.5 N — less
+   than the fit, so a loose brick is felt before it moves. Encoder lag is a poor sense
+   of touch here: backlash and stiff servos hid contact until the arm pushed 20 N+.
+3. **Look, and slide it** if it is jammed off-centre: held down lightly (~2 N), dragged by
+   the brick-to-brick offset the camera sees. A brick the stud rims can guide in has
+   usually already gone home during step 2.
+4. **Push** to ~8 N, force-controlled, then ease off and **look again**: not home, push
+   again, harder.
+5. **Open the jaws before leaving.**
 
-| strategy (realistic error)                        | success |
-| ------------------------------------------------- | ------- |
-| place exactly (the ideal-mode expert)            | 18/50   |
-| set down, align, plain press                      | 22/50   |
-| set down, align, spiral-search press (default)    | 32/50   |
-| any of them with perfect information              | 30/30   |
+Along the way the jaws press at 45° to the brick — the fixed pad is 7.2 mm thick and the
+channels between studs 6.4 mm wide, so pressing square wedged the pad into a channel and
+the brick left with it — the approach over the loose brick is slow, and a pick that
+comes up empty is retried from fresh looks.
 
-The remaining failures split between bricks pushed nearly home (~0.7 mm short) and
-bricks that landed 4–6 mm off, beyond what the spiral covers. Re-grasping and retrying is
-the obvious next step and is not implemented.
+Scored as seated only when pushed fully home (within 0.5 mm):
+
+| strategy                                               | realistic error (seeds 0–149) | perfect information (seeds 0–29) |
+| ------------------------------------------------------ | ----------------------------- | -------------------------------- |
+| lower it into its seat and let go (the ideal expert)   | 0/50 (seeds 0–49)             | 0/30                             |
+| set down, feel, slide, push (default)                  | 149/150                       | 30/30                            |
+
+Lowering a brick into its seat never seats it — like a real one it stops 1–3 mm up on
+the studs — so every one of those is a brick left sitting on top. The one failure left
+(seed 70) is a pick: at the far edge of the reach, where calibration error is largest,
+the gripper knocked the yellow brick onto its side, and the expert does not turn bricks
+back over.
 
 ```bash
 MUJOCO_GL=egl python -m examples.so101_block_stacking.demo --task duplo_yellow_on_blue --collision snap --realism realistic --episodes 20 --quiet

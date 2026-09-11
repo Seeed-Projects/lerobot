@@ -205,7 +205,7 @@ class SO101StackEnv(gym.Env):
         return self.joint_positions() - self._errors.joint_offset
 
     def world_state(self) -> WorldState:
-        """What a controller would know: encoder readings, and what the camera sees.
+        """What a controller would know: encoder and load readings, and what the camera sees.
 
         With realism on, the gripper position is the controller's *belief* -- forward
         kinematics of the encoder readings -- not the truth, and block poses come through
@@ -218,11 +218,13 @@ class SO101StackEnv(gym.Env):
                 site_pos=self.data.site_xpos[self._site].copy(),
                 block_pos=pos,
                 block_yaw=yaw,
+                effort=self.data.actuator_force.copy(),
             )
         q = self.measured_joints()
         site, _ = self.kinematics.forward(q[:5], q[5])
         seen_pos, seen_yaw = self._errors.look(pos, yaw)
-        return WorldState(q=q, site_pos=site, block_pos=seen_pos, block_yaw=seen_yaw)
+        effort = self._errors.load(self.data.actuator_force.copy())
+        return WorldState(q=q, site_pos=site, block_pos=seen_pos, block_yaw=seen_yaw, effort=effort)
 
     # -- gym API -----------------------------------------------------------
     def reset(self, *, seed: int | None = None, options: dict | None = None):
@@ -235,7 +237,10 @@ class SO101StackEnv(gym.Env):
         cfg = self.scene_cfg
         half = self.spec.height / 2.0
 
-        mujoco.mj_resetData(self.model, self.data)
+        # A fresh MjData rather than mj_resetData: the latter leaves solver scratch from the
+        # last episode behind, and in a contact-rich episode that alone made a seed end
+        # differently depending on what ran before it.
+        self.data = mujoco.MjData(self.model)
 
         pts: list[np.ndarray] = []
         for _ in range(cfg.n_blocks):
@@ -259,8 +264,11 @@ class SO101StackEnv(gym.Env):
         self.data.qpos[self._jnt_qpos] = self.home_qpos + self._errors.joint_offset
         self.data.ctrl[:] = self.home_qpos + self._errors.joint_offset
         mujoco.mj_forward(self.model, self.data)
+        # Through _physics_step, so the press-fit friction (which lives on the model, not
+        # in `data`) is recomputed for the new layout instead of carrying over from the
+        # last episode -- that made an episode depend on the one before it.
         for _ in range(self.task_cfg.settle_steps):
-            mujoco.mj_step(self.model, self.data)
+            self._physics_step()
 
         pos, _ = self.block_poses()
         if cfg.order == "listed":
@@ -406,11 +414,11 @@ class SO101StackEnv(gym.Env):
     def _update_fit(self) -> None:
         """Press fit between interlocking bricks ("snap" collision model).
 
-        For each pair where one brick sits on the other with its studs engaged -- within
-        `fit_engage` of seated, centred to within the stud clearance -- the tendon joining
-        their centres gets `fit_force` of dry friction; otherwise none. Friction on the
-        tendon's length is friction on the bricks sliding apart or together along the
-        stack, solved implicitly by MuJoCo (see `DuploSpec.fit_force`).
+        For each pair stacked one on the other, the tendon joining their centres gets dry
+        friction: none while the upper brick's centre tube is still above the stud tops,
+        rising over `fit_lead_in` as the tube spreads the studs, then `fit_force` down to
+        seated. Friction on the tendon's length is friction on the bricks sliding apart or
+        together along the stack, solved implicitly by MuJoCo (see `DuploSpec.fit_force`).
         """
         if not self._fit:
             return
@@ -427,8 +435,11 @@ class SO101StackEnv(gym.Env):
         for tid, i, j in self._fit_tendons:
             pi, pj = pos[self._block_bodies[i]], pos[self._block_bodies[j]]
             s = abs(pj[2] - pi[2]) - spec.height  # 0 when one is seated on the other
-            engaged = -0.0005 <= s <= spec.fit_engage and np.linalg.norm(pj[:2] - pi[:2]) < 0.002
-            m.tendon_frictionloss[tid] = spec.fit_force if engaged else 0.0
+            if s < -0.0005 or np.linalg.norm(pj[:2] - pi[:2]) > 0.002:
+                m.tendon_frictionloss[tid] = 0.0  # side by side, or not stacked
+                continue
+            engaged = np.clip((spec.fit_start - s) / spec.fit_lead_in, 0.0, 1.0)
+            m.tendon_frictionloss[tid] = spec.fit_force * engaged
 
     def settle_and_score(self, steps: int = 45) -> tuple[int, bool]:
         """Let the tower come to rest, then score it.

@@ -28,6 +28,8 @@ where it is told. A real SO-101 has neither:
   0.5 deg at the shoulder is already ~2 mm at the gripper.
 - **Backlash.** Free play in the servo gearing, which the encoder cannot see (it reads
   the motor side). Modelled physically in the arm, see `assets.py`.
+- **Load readings.** Each servo also reports its load; that is how the arm can feel it
+  has touched something. The readings are noisy.
 
 The numbers in `REALISM` are assumptions, stated as such -- not measurements of any
 particular robot. They are meant to be in the right range for a hobby arm with a
@@ -51,6 +53,7 @@ class RealismConfig:
     block_yaw_noise: float = 0.0  # rad, sigma of fresh noise on each look
     joint_offset: float = 0.0  # rad, sigma of each joint's per-episode calibration offset
     backlash: bool = False  # +-0.5 deg of gear lash in every arm joint
+    load_noise: float = 0.0  # N*m, sigma of noise on each servo load reading
 
     @property
     def ideal(self) -> bool:
@@ -64,6 +67,7 @@ class RealismConfig:
             block_yaw_noise=self.block_yaw_noise * k,
             joint_offset=self.joint_offset * k,
             backlash=self.backlash,
+            load_noise=self.load_noise * k,
         )
 
 
@@ -76,6 +80,9 @@ REALISM: dict[str, RealismConfig] = {
         block_yaw_noise=float(np.radians(1.5)),
         joint_offset=float(np.radians(0.5)),
         backlash=True,
+        # The STS3215 reports its load (Present_Load) in steps of ~0.1% of stall torque;
+        # readings jitter by more than that.
+        load_noise=0.02,
     ),
 }
 
@@ -90,6 +97,12 @@ class EpisodeErrors:
             rng.normal(0.0, cfg.joint_offset, n_joints) if cfg.joint_offset else np.zeros(n_joints)
         )
         self.pos_bias = rng.normal(0.0, cfg.block_pos_bias, 3) if cfg.block_pos_bias else np.zeros(3)
+
+    def load(self, effort: np.ndarray) -> np.ndarray:
+        """What the servos report for true joint torques `effort`."""
+        if self.cfg.load_noise:
+            effort = effort + self.rng.normal(0.0, self.cfg.load_noise, effort.shape)
+        return effort
 
     def look(self, pos: np.ndarray, yaw: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """What a camera reports for true block poses `pos` (n, 3) and `yaw` (n,)."""

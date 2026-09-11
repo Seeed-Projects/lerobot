@@ -129,6 +129,16 @@ class SO101Kinematics:
         mujoco.mj_kinematics(self.model, d)
         return d.site_xpos[self.site_id].copy(), d.site_xmat[self.site_id].reshape(3, 3).copy()
 
+    def site_jacobian(self, q_arm: np.ndarray) -> np.ndarray:
+        """(3, 5) positional Jacobian of the grasp site w.r.t. the arm joints."""
+        d = self._data
+        d.qpos[self.qpos_adr] = q_arm
+        mujoco.mj_kinematics(self.model, d)
+        mujoco.mj_comPos(self.model, d)
+        jacp = np.zeros((3, self.model.nv))
+        mujoco.mj_jacSite(self.model, d, jacp, None, self.site_id)
+        return jacp[:, self.dof_adr].copy()
+
     def approach_axis(self, q_arm: np.ndarray) -> np.ndarray:
         """World-frame direction the fingers point for the given arm angles."""
         _, rot = self.forward(q_arm)
