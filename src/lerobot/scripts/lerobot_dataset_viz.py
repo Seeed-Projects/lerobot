@@ -132,34 +132,53 @@ def to_hwc_float32_numpy(chw_float32_torch: torch.Tensor) -> np.ndarray:
     return hwc_float32_numpy
 
 
-def build_blueprint_from_dataset(dataset: LeRobotDataset):
-    """Build a Rerun blueprint laying out camera images and time series for the given dataset.
-
-    Camera images and scalar signals (action, state, reward, done, success) are arranged in a grid.
-    The per-dimension series names for ``action`` and ``state`` are applied directly
-    via blueprint overrides.
-    """
+def _episode_views(dataset: LeRobotDataset, prefix: str = ""):
+    """Build the per-episode set of views, rooted under ``prefix`` (e.g. ``"episode_0/"``)."""
     import rerun as rr
     import rerun.blueprint as rrb
 
-    views = [rrb.Spatial2DView(origin=key, name=key) for key in dataset.meta.camera_keys]
+    views = [rrb.Spatial2DView(origin=f"{prefix}{key}", name=key) for key in dataset.meta.camera_keys]
 
     # Style multi-dimensional signals (action, state) with per-dimension names.
     for origin, key in ((ACTION, ACTION), ("state", OBS_STATE)):
         if key in dataset.features:
             names = get_feature_names(dataset, key)
             styling = rr.SeriesLines(names=names)
-            views.append(rrb.TimeSeriesView(origin=origin, name=origin, overrides={origin: styling}))
+            path = f"{prefix}{origin}"
+            views.append(rrb.TimeSeriesView(origin=path, name=origin, overrides={path: styling}))
     for key in (DONE, REWARD, SUCCESS):
         if key in dataset.features:
-            views.append(rrb.TimeSeriesView(origin=key, name=key))
+            views.append(rrb.TimeSeriesView(origin=f"{prefix}{key}", name=key))
 
-    return rrb.Blueprint(rrb.Grid(*views))
+    return views
+
+
+def build_blueprint_from_dataset(dataset: LeRobotDataset, episode_indices: list[int] | None = None):
+    """Build a Rerun blueprint laying out camera images and time series for the given dataset.
+
+    Camera images and scalar signals (action, state, reward, done, success) are arranged in a grid.
+    The per-dimension series names for ``action`` and ``state`` are applied directly
+    via blueprint overrides.
+
+    When ``episode_indices`` holds more than one episode, each episode gets its own tab over
+    its own ``episode_{i}/`` entity subtree, so episodes stay separate instead of overwriting
+    each other on shared entity paths.
+    """
+    import rerun.blueprint as rrb
+
+    if not episode_indices or len(episode_indices) <= 1:
+        return rrb.Blueprint(rrb.Grid(*_episode_views(dataset)))
+
+    tabs = [
+        rrb.Grid(*_episode_views(dataset, prefix=f"episode_{e}/"), name=f"episode {e}")
+        for e in episode_indices
+    ]
+    return rrb.Blueprint(rrb.Tabs(*tabs))
 
 
 def visualize_dataset(
     dataset: LeRobotDataset,
-    episode_index: int,
+    episode_index: int | None,
     batch_size: int = 32,
     num_workers: int = 0,
     mode: str = "local",
@@ -212,8 +231,14 @@ def visualize_dataset(
     import rerun as rr
 
     spawn_local_viewer = mode == "local" and not save
-    blueprint = build_blueprint_from_dataset(dataset)
-    rr.init(f"{repo_id}/episode_{episode_index}", spawn=spawn_local_viewer, default_blueprint=blueprint)
+    if episode_index is None:
+        episode_indices = sorted(int(e) for e in dataset.meta.episodes["episode_index"])
+    else:
+        episode_indices = [episode_index]
+    multi_episode = len(episode_indices) > 1
+    blueprint = build_blueprint_from_dataset(dataset, episode_indices)
+    episode_label = "all_episodes" if episode_index is None else f"episode_{episode_index}"
+    rr.init(f"{repo_id}/{episode_label}", spawn=spawn_local_viewer, default_blueprint=blueprint)
 
     # Manually call python garbage collector after `rr.init` to avoid hanging in a blocking flush
     # when iterating on a dataloader with `num_workers` > 0
@@ -254,6 +279,18 @@ def visualize_dataset(
             rr.set_time("frame_index", sequence=batch["index"][i].item() - first_index)
             rr.set_time("timestamp", timestamp=batch["timestamp"][i].item())
 
+            # Each episode owns an `episode_{i}/` subtree, so episodes don't overwrite one
+            # another on shared paths. `episode_frame` then scrubs all episodes in parallel,
+            # each showing its own frame N.
+            prefix = ""
+            if multi_episode and "episode_index" in batch:
+                episode_i = int(batch["episode_index"][i].item())
+                prefix = f"episode_{episode_i}/"
+                rr.set_time("episode", sequence=episode_i)
+                rr.log(f"{prefix}episode_index", rr.Scalars(float(episode_i)))
+            if "frame_index" in batch:
+                rr.set_time("episode_frame", sequence=int(batch["frame_index"][i].item()))
+
             # display each camera image (or depth map)
             for key in dataset.meta.camera_keys:
                 if key in dataset.meta.depth_keys:
@@ -264,34 +301,34 @@ def visualize_dataset(
                         colormap=rr.components.Colormap.Viridis,
                         depth_range=depth_ranges.get(key),
                     )
-                    rr.log(key, entity=depth_entity)
+                    rr.log(f"{prefix}{key}", entity=depth_entity)
                 else:
                     img = to_hwc_uint8_numpy(batch[key][i])
                     img_entity = rr.Image(img).compress() if display_compressed_images else rr.Image(img)
-                    rr.log(key, entity=img_entity)
+                    rr.log(f"{prefix}{key}", entity=img_entity)
 
             # display the action space (e.g. actuators command)
             if ACTION in batch:
-                rr.log(ACTION, rr.Scalars(batch[ACTION][i].numpy()))
+                rr.log(f"{prefix}{ACTION}", rr.Scalars(batch[ACTION][i].numpy()))
 
             # display the observed state space (e.g. agent position in joint space)
             if OBS_STATE in batch:
-                rr.log("state", rr.Scalars(batch[OBS_STATE][i].numpy()))
+                rr.log(f"{prefix}state", rr.Scalars(batch[OBS_STATE][i].numpy()))
 
             if DONE in batch:
-                rr.log(DONE, rr.Scalars(batch[DONE][i].item()))
+                rr.log(f"{prefix}{DONE}", rr.Scalars(batch[DONE][i].item()))
 
             if REWARD in batch:
-                rr.log(REWARD, rr.Scalars(batch[REWARD][i].item()))
+                rr.log(f"{prefix}{REWARD}", rr.Scalars(batch[REWARD][i].item()))
 
             if SUCCESS in batch:
-                rr.log(SUCCESS, rr.Scalars(batch[SUCCESS][i].item()))
+                rr.log(f"{prefix}{SUCCESS}", rr.Scalars(batch[SUCCESS][i].item()))
 
     # save .rrd locally
     if mode == "local" and save:
         output_dir.mkdir(parents=True, exist_ok=True)
         repo_id_str = repo_id.replace("/", "_")
-        rrd_path = output_dir / f"{repo_id_str}_episode_{episode_index}.rrd"
+        rrd_path = output_dir / f"{repo_id_str}_{episode_label}.rrd"
         rr.save(rrd_path)
         return rrd_path
 
@@ -316,8 +353,9 @@ def main():
     parser.add_argument(
         "--episode-index",
         type=int,
-        required=True,
-        help="Episode to visualize.",
+        default=None,
+        help="Episode to visualize. Omit to load every episode and pick one in the viewer "
+        "using the 'episode' timeline.",
     )
     parser.add_argument(
         "--root",
@@ -446,7 +484,16 @@ def main():
 
     init_logging()
     logging.info("Loading dataset")
-    dataset = LeRobotDataset(repo_id, episodes=[args.episode_index], root=root, tolerance_s=tolerance_s)
+    # episodes=None loads every episode; the viewer then selects one via the 'episode' timeline.
+    episodes = None if args.episode_index is None else [args.episode_index]
+    dataset = LeRobotDataset(repo_id, episodes=episodes, root=root, tolerance_s=tolerance_s)
+    if args.episode_index is None:
+        logging.info(
+            "Loaded all %d episodes. Each episode has its own tab in the viewer (one per "
+            "'episode_N/' subtree); scrub 'episode_frame' to play them in parallel, or "
+            "'frame_index' to walk the whole dataset end to end.",
+            dataset.meta.total_episodes,
+        )
 
     visualize_dataset(dataset, **kwargs)
 
