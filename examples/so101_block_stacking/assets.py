@@ -219,9 +219,11 @@ def _box(name: str, pos, half, rgba) -> ET.Element:
             "rgba": rgba,
             "condim": "4",
             "friction": "1.6 0.05 0.0005",
-            "solimp": "0.95 0.99 0.001",
+            # Hard, like the blocks: a softer pad let the fingertips sink ~0.7 mm into a
+            # brick's studs while pressing it home.
+            "solimp": "0.99 0.999 0.0005",
             "solref": "0.004 1",
-            "priority": "2",  # pad friction wins over the block's
+            "priority": "2",  # pad friction (and stiffness) win over the block's
         },
     )
 

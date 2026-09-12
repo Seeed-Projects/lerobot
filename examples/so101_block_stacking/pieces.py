@@ -129,7 +129,7 @@ class CubeSpec(PieceSpec):
             {self._inertial()}
             <geom name="block_{name}_geom" type="box" size="{_f(half, half, half)}"
                   rgba="{self.rgba(color)}" condim="4" friction="1.0 0.02 0.0002"
-                  solimp="0.95 0.99 0.001" solref="0.005 1"/>
+                  solimp="0.99 0.999 0.0005" solref="0.005 1"/>
         </body>"""
 
 
@@ -219,7 +219,13 @@ class DuploSpec(PieceSpec):
     def body_xml(self, name: str, color: str, collision: str) -> str:
         rgba = self.rgba(color)
         half = self.height / 2.0
-        mat = f'condim="4" friction="{self.brick_friction} 0.02 0.0002" solimp="0.95 0.99 0.001" solref="0.004 1"'
+        # ABS is rigid: only the fit (studs and tube) gives, and that is modelled as friction.
+        # With softer contact impedance (0.95-0.99) an 8 N press sank the bricks into each
+        # other and into the table by 0.2-0.6 mm, visibly; at 0.99-0.999, ~0.03 mm.
+        mat = (
+            f'condim="4" friction="{self.brick_friction} 0.02 0.0002" '
+            'solimp="0.99 0.999 0.0005" solref="0.004 1"'
+        )
         col = f'group="3" rgba="{rgba}" {mat}'
         parts = [
             f'<geom name="{name}_visual" type="mesh" mesh="ldraw_{self.ldraw_part}" rgba="{rgba}" '

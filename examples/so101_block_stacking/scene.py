@@ -198,7 +198,8 @@ def build_scene_xml(cfg: SceneConfig) -> str:
         <!-- Kept small on purpose: the shadow map is fitted to the scene extents, so a
              large table wastes resolution and aliases visibly in the observations. -->
         <geom name="table" type="plane" size="0.55 0.55 0.02" pos="0.12 0 0"
-              material="table" condim="4" friction="1.0 0.02 0.0002"/>
+              material="table" condim="4" friction="1.0 0.02 0.0002"
+              solimp="0.99 0.999 0.0005" solref="0.004 1"/>
 
         <!-- Fixed scene cameras, all aimed at the workspace centre. `wrist` is
              defined inside the arm model. -->

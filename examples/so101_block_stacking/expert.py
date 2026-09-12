@@ -89,6 +89,8 @@ class Waypoint:
     measure_seat: bool = False
     # Tool speed limit for this move (m/s); 0 = ExpertConfig.max_cart_speed.
     max_speed: float = 0.0
+    # Going down to pick: if the jaws meet something on the way, stop, rise, look again.
+    abort_on_contact: bool = False
     # Push down with this force (N, felt through the servo loads) instead of going to
     # `pos`; `pos` is then only the lowest the tool may go.
     push_force: float = 0.0
@@ -133,6 +135,19 @@ class ExpertConfig:
     # squeezed out on the lift), look again and pick it up again, this many times.
     # Without this the expert went on to "align" an empty gripper.
     grasp_retries: int = 2
+    # With calibration error the open jaws can come down on top of the block instead of
+    # around it. Felt through the servo loads (see touch_force; higher here, because the
+    # descent is fast and its own accelerations show in the loads), the expert stops,
+    # rises and picks again with the jaws opened this much wider -- instead of pushing
+    # down on the block until the move times out, which cost ~18 s and the episode.
+    descend_abort_force: float = 6.0  # N
+    # So the descent to a pick is split: fast to `feel_above` over the block's top, then
+    # slowly, feeling, until the fingertips are past its top edge (below that they are
+    # beside the block, not on it). Felt over a fast 50 mm drop instead, the change in the
+    # arm's own weight load and its braking read as a 20-35 N push, every time.
+    feel_above: float = 0.010  # m
+    feel_speed: float = 0.05  # m/s
+    retry_widen: float = 0.006  # m more jaw opening per retry
     # Press placement (snap-fit bricks): set the brick down on the studs, let go, and push
     # it home with the nearly closed jaws. With real position error this is how it has to
     # be done -- lowering it straight into its seat while clamped only works if the arm
@@ -165,6 +180,9 @@ class ExpertConfig:
     # the arm sagged ~9 mm below its path doing that, and with calibration error already
     # putting it lower than it thinks, a pad clipped the brick and threw it off the stack.
     press_approach_speed: float = 0.04  # m/s
+    # Ease off a push slowly. Released all at once, the few tenths of a millimetre the
+    # contacts give under the push came back as a ~0.3 m/s kick and popped the brick off.
+    unload_speed: float = 0.005  # m/s
     press_hold_steps: int = 6  # the force must hold this many steps running to count
     felt_smoothing: float = 0.5  # weight of each new load reading in the running average
     # After a push, a look: still this far above seated (m) and it is pushed again, harder.
@@ -234,6 +252,7 @@ class StackingExpert:
         self._slide_round = 0
         self._free_lag = 0.0
         self._retries = 0
+        self._widen = 0  # retries so far that met the block on the way down
         self._replan = False
         self._load_base: np.ndarray | None = None
         self._felt: np.ndarray | None = None  # running average of the felt force
@@ -352,7 +371,7 @@ class StackingExpert:
 
         grasp_z = self.grasp_height
         hold_gap = self.block_width - 2 * cfg.grasp_inset
-        open_gap = self.block_width + cfg.open_margin
+        open_gap = self.block_width + cfg.open_margin + self._widen * cfg.retry_widen
         release_gap = self.block_width + cfg.release_margin
         # Opening frees the block on the moving side only, so the whole release margin is
         # the room available to slide back into. Leave 2 mm of it unused.
@@ -443,7 +462,15 @@ class StackingExpert:
                 ),
                 # Ease off to where the jaws first touched before lifting away, so they
                 # leave the brick without dragging on it.
-                at(up, cfg.press_gap, jaw=place_axis, tol=0.05, measure_seat=True, label=f"unload[{bi}]"),
+                at(
+                    up,
+                    cfg.press_gap,
+                    jaw=place_axis,
+                    tol=0.05,
+                    measure_seat=True,
+                    max_speed=cfg.unload_speed,
+                    label=f"unload[{bi}]",
+                ),
                 at(up, cfg.press_gap, jaw=place_axis, label=f"pressup[{bi}]"),
                 # Open up before anything else moves. Finishing right over the stack with
                 # the jaws shut, the next joint-space move (parking the arm) dipped them back
@@ -490,7 +517,15 @@ class StackingExpert:
             # Rise in place first, so the very first lateral move also starts high.
             at([state.site_pos[0], state.site_pos[1], travel_z], open_gap, label=f"rise[{bi}]"),
             at([src_site[0], src_site[1], travel_z], open_gap, measure_pick=True, label=f"approach[{bi}]"),
-            at(src_site, open_gap, tol=0.004, label=f"descend[{bi}]"),
+            at(self._pre_descend(src_site), open_gap, label=f"predescend[{bi}]"),
+            at(
+                src_site,
+                open_gap,
+                tol=0.004,
+                abort_on_contact=True,
+                max_speed=cfg.feel_speed,
+                label=f"descend[{bi}]",
+            ),
             at(src_site, hold_gap, settle=cfg.grip_steps, measure_carry=True, label=f"close[{bi}]"),
             at([src_site[0], src_site[1], travel_z], hold_gap, label=f"lift[{bi}]"),
             # The wrist turns to the place yaw during this move. Measure again at its end,
@@ -506,6 +541,15 @@ class StackingExpert:
             ),
             *tail,
         ]
+
+    def _block_top(self) -> float:
+        """Height of the top of a block resting on the table (its studs, for Duplo)."""
+        return self.block_height + self.stud_height
+
+    def _pre_descend(self, src_site: np.ndarray) -> np.ndarray:
+        """Where the fast part of the descent to a pick stops: fingertips just over the block."""
+        z = self._block_top() + self.cfg.feel_above + PAD_TIP_BELOW_SITE
+        return np.array([src_site[0], src_site[1], max(z, src_site[2])])
 
     def _set_down_lift(self) -> float:
         """Height of the set-down pose above the exact place pose, in press mode."""
@@ -757,6 +801,8 @@ class StackingExpert:
         for wp in self._wps[self._idx + 1 :]:
             if wp.label.startswith(("descend", "close")):
                 wp.pos, wp.jaw_axis = src_site.copy(), axis
+            elif wp.label.startswith("predescend"):
+                wp.pos, wp.jaw_axis = self._pre_descend(src_site), axis
             elif wp.label.startswith("lift"):
                 wp.pos, wp.jaw_axis = np.array([src_site[0], src_site[1], wp.pos[2]]), axis
         # Correct at height first, so the descent itself stays vertical.
@@ -814,11 +860,37 @@ class StackingExpert:
 
         # --- Cartesian interpolation toward the waypoint ---------------------
         goal = wp.pos if wp.pos is not None else self._cart
+        if wp.abort_on_contact and self._steps_on_wp <= 3 and state.effort is not None:
+            self._load_base = np.asarray(state.effort[:5], float).copy()  # free air, at rest
+            self._felt = None
         felt = self._tool_force(state)
         if felt is not None:  # one reading per step, averaged: single spikes are noise
             k = cfg.felt_smoothing
             self._felt = felt if self._felt is None else k * felt + (1.0 - k) * self._felt
             felt = self._felt
+        above_block = self._cart[2] - PAD_TIP_BELOW_SITE > self._block_top() - 0.002
+        if (
+            wp.abort_on_contact
+            and felt is not None
+            and self._steps_on_wp > 3
+            and felt[2] < 0.5 * cfg.descend_abort_force
+        ):
+            # still free: follow the slow drift in the arm's gravity load as it descends
+            self._load_base = 0.8 * self._load_base + 0.2 * np.asarray(state.effort[:5], float)
+        if (
+            wp.abort_on_contact
+            and felt is not None
+            and above_block
+            and self._steps_on_wp > 3
+            and felt[2] > cfg.descend_abort_force
+            and self._retries < cfg.grasp_retries
+        ):
+            # Hit the block coming down: start the pick over, from fresh looks, wider.
+            self._retries += 1
+            self._widen += 1
+            self._load_base = None
+            self._wps, self._idx, self._hold, self._steps_on_wp = [], 0, 0, 0
+            return self._q_cmd.copy()
         if wp.push_force > 0 and felt is not None:
             # Advance while the push is short of its force, back off if well over it; never
             # below `pos`. A press is done once it has held the force for `settle` steps;
@@ -967,6 +1039,7 @@ class StackingExpert:
                 pos=pos - np.array([0.0, 0.0, perch]),
                 settle=cfg.seat_samples,
                 measure_seat=True,
+                max_speed=cfg.unload_speed,
                 label=here.label,
                 **common,
             ),
@@ -992,6 +1065,7 @@ class StackingExpert:
         if self._idx >= len(self._wps):
             self._level += 1
             self._retries = 0
+            self._widen = 0
             self._load_base = None
             self._wps = []
             self._idx = 0

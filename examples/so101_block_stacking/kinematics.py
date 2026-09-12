@@ -124,6 +124,7 @@ class SO101Kinematics:
     def forward(self, q_arm: np.ndarray, q_gripper: float = 0.0):
         """Return (site position, site rotation matrix) for the given arm angles."""
         d = self._data
+        d.qpos[:] = self.model.qpos0
         d.qpos[self.qpos_adr] = q_arm
         d.qpos[self.gripper_qpos_adr] = q_gripper
         mujoco.mj_kinematics(self.model, d)
@@ -132,6 +133,7 @@ class SO101Kinematics:
     def site_jacobian(self, q_arm: np.ndarray) -> np.ndarray:
         """(3, 5) positional Jacobian of the grasp site w.r.t. the arm joints."""
         d = self._data
+        d.qpos[:] = self.model.qpos0  # see solve(): nothing left over from earlier calls
         d.qpos[self.qpos_adr] = q_arm
         mujoco.mj_kinematics(self.model, d)
         mujoco.mj_comPos(self.model, d)
@@ -189,6 +191,10 @@ class SO101Kinematics:
         q = np.clip(q, self.limits[:, 0], self.limits[:, 1])
 
         d = self._data
+        # Start from the model's default pose, not whatever the last call left (the jaw
+        # angle set by jaw_opening, say). It moves the arm's centre of mass, so the result
+        # differed in the last bit -- enough for one episode to depend on the one before.
+        d.qpos[:] = self.model.qpos0
         jacp = np.zeros((3, self.model.nv))
         jacr = np.zeros((3, self.model.nv))
         pos_err = axis_err = np.inf
@@ -315,6 +321,7 @@ class SO101Kinematics:
         Computed from the pad boxes in the model, so it tracks any pad change.
         """
         m, d = self.model, self._data
+        d.qpos[:] = m.qpos0  # from the default pose, so cached results never depend on history
         d.qpos[self.gripper_qpos_adr] = angle
         mujoco.mj_kinematics(m, d)
         site_rot = d.site_xmat[self.site_id].reshape(3, 3)
@@ -346,6 +353,7 @@ class SO101Kinematics:
     def pad_depth(self, angle: float) -> float:
         """Depth below the grasp site of the lowest point of either pad, at `angle`."""
         m, d = self.model, self._data
+        d.qpos[:] = m.qpos0  # from the default pose, so cached results never depend on history
         d.qpos[self.gripper_qpos_adr] = angle
         mujoco.mj_kinematics(m, d)
         site_rot = d.site_xmat[self.site_id].reshape(3, 3)

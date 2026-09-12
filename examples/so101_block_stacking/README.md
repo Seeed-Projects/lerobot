@@ -19,16 +19,16 @@ an imitation policy without touching hardware.
 
 | task                   | pieces           | seeds             | success | mean episode |
 | ---------------------- | ---------------- | ----------------- | ------- | ------------ |
-| `duplo_yellow_on_blue` | 2 Duplo, studded | 0–399             | 400/400 | 6.7 s        |
-| `duplo_yellow_on_blue` | 2 Duplo, solid   | 0–29              | 30/30   | 6.8 s        |
-| `cubes`                | 3 x 20 mm        | 0–59, 1000–1199, 2000–2199 | 460/460 | 13.4 s |
-| `cubes`                | 4 x 20 mm        | 0–39              | 40/40   | 20.3 s       |
+| `duplo_yellow_on_blue` | 2 Duplo, studded | 0–399             | 400/400 | 7.5 s        |
+| `duplo_yellow_on_blue` | 2 Duplo, solid   | 0–29              | 30/30   | 7.6 s        |
+| `cubes`                | 3 x 20 mm        | 0–59, 1000–1199, 2000–2199 | 460/460 | 15.0 s |
+| `cubes`                | 4 x 20 mm        | 0–39              | 40/40   | 22.6 s       |
 
 Seeds 0–99 were used while developing; the rest are held out.
 
 Every Duplo success is fully seated: the yellow brick ends 0.2–0.5 mm off centre (inside
 the stud clearance), at exactly one body height up, and within 0.1° of the blue one. An
-episode runs in about 0.15 s of wall time.
+episode runs in about 0.2 s of wall time.
 
 ## Install
 
@@ -121,10 +121,12 @@ brick back into a solid block. With the real shape, a brick dropped square-on se
 exactly one body height; rotated 45° it rests on top of the studs instead, and is not
 counted as stacked.
 
-One deliberate deviation: the real brick grips through an interference fit on its centre
-tube, which rigid-body contact cannot reproduce. The simulated one locates the studs with
-slightly deeper ribs (0.4 mm clearance) and draws the tube without colliding with it. It
-seats and locks, but it does not clutch — a seated brick lifts off freely.
+The default `--collision studded` model leaves one thing out: the real brick grips
+through an interference fit on its centre tube. This one locates the studs with slightly
+deeper ribs (0.4 mm clearance) and draws the tube without colliding with it, so it seats
+and locks but does not clutch — a seated brick lifts off freely, and one set down drops
+straight home. `--collision snap` adds the tube and the clutch, so a brick has to be
+pushed in; see [Realistic mode](#realistic-mode).
 
 `--collision solid` swaps in a plain box (studs drawn, not collided) for comparison.
 
@@ -195,6 +197,9 @@ SO-101 has none of that. `--realism realistic --collision snap` removes each sho
   it is pushed; one further off just sits on top. The geometry is real; the flex is too
   stiff to simulate at a 600 Hz step, so the grip it produces is applied as dry friction
   between the two bricks (see `DuploSpec.fit_force` for why it is not rigid interference).
+  Nothing else gives: the brick bodies, the table and the fingertips are stiff contacts
+  (an 8 N press sinks one brick into another by ~0.03 mm), and the brick mesh keeps its
+  edges sharp instead of shading its flat faces as if they were bent.
 
 Every number in `realism.py` is an assumption meant to be in the right range for a hobby
 arm with a calibrated camera, not a measurement of a particular robot. The force values
@@ -223,20 +228,20 @@ push it in:
 Along the way the jaws press at 45° to the brick — the fixed pad is 7.2 mm thick and the
 channels between studs 6.4 mm wide, so pressing square wedged the pad into a channel and
 the brick left with it — the approach over the loose brick is slow, and a pick that
-comes up empty is retried from fresh looks.
+comes up empty — or whose jaws meet the block on the way down (felt through the servo
+loads) — is retried from fresh looks, with the jaws opened wider.
 
 Scored as seated only when pushed fully home (within 0.5 mm):
 
 | strategy                                               | realistic error (seeds 0–149) | perfect information (seeds 0–29) |
 | ------------------------------------------------------ | ----------------------------- | -------------------------------- |
 | lower it into its seat and let go (the ideal expert)   | 0/50 (seeds 0–49)             | 0/30                             |
-| set down, feel, slide, push (default)                  | 149/150                       | 30/30                            |
+| set down, feel, slide, push (default)                  | 148/150                       | 30/30                            |
 
 Lowering a brick into its seat never seats it — like a real one it stops 1–3 mm up on
-the studs — so every one of those is a brick left sitting on top. The one failure left
-(seed 70) is a pick: at the far edge of the reach, where calibration error is largest,
-the gripper knocked the yellow brick onto its side, and the expert does not turn bricks
-back over.
+the studs — so every one of those is a brick left sitting on top. Of the two failures
+left, seed 109 is a pick that knocks the yellow brick onto its side (the expert does not
+turn bricks back over), and seed 54 ends cocked 4° on the studs, pushed in on one side.
 
 ```bash
 MUJOCO_GL=egl python -m examples.so101_block_stacking.demo --task duplo_yellow_on_blue --collision snap --realism realistic --episodes 20 --quiet

@@ -178,21 +178,51 @@ def signed_volume(verts: np.ndarray, faces: np.ndarray) -> float:
     return float(np.einsum("ij,ij->i", a, np.cross(b, c)).sum() / 6.0)
 
 
+def crease_normals(verts: np.ndarray, faces: np.ndarray, crease_deg: float = 30.0) -> np.ndarray:
+    """One normal per face corner, (n_faces, 3, 3), smoothed only across gentle edges.
+
+    Left to itself MuJoCo averages the normals of every face meeting at a vertex, and the
+    brick's corners are shared by faces at right angles: its big flat faces then render
+    with folds of light and shade across them, as if the plastic were crumpled. Averaging
+    only faces within `crease_deg` keeps flat faces flat and the studs round.
+    """
+    a, b, c = verts[faces[:, 0]], verts[faces[:, 1]], verts[faces[:, 2]]
+    fn = np.cross(b - a, c - a)  # length = 2 * area, so the sums below are area-weighted
+    unit = fn / np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-30)
+    cos_crease = np.cos(np.radians(crease_deg))
+    by_vertex: dict[int, list[int]] = {}
+    for f, tri in enumerate(faces):
+        for v in tri:
+            by_vertex.setdefault(int(v), []).append(f)
+    out = np.zeros((len(faces), 3, 3))
+    for f, tri in enumerate(faces):
+        for k, v in enumerate(tri):
+            near = [g for g in by_vertex[int(v)] if unit[g] @ unit[f] >= cos_crease]
+            n = fn[near].sum(axis=0)
+            out[f, k] = n / max(np.linalg.norm(n), 1e-30)
+    return out
+
+
 def write_obj(part: str, dst: Path) -> Path:
     verts, faces = build_mesh(part)
     if signed_volume(verts, faces) < 0:  # safety net; BFC handling should make this rare
         faces = faces[:, ::-1]
+    normals = crease_normals(verts, faces).reshape(-1, 3)
     dst.parent.mkdir(parents=True, exist_ok=True)
     lines = [f"# LDraw part {part}, converted for MuJoCo. Source: {LIBRARY} (CC BY 4.0)\n"]
     lines += [f"v {x:.7f} {y:.7f} {z:.7f}\n" for x, y, z in verts]
-    lines += [f"f {a + 1} {b + 1} {c + 1}\n" for a, b, c in faces]
+    lines += [f"vn {x:.5f} {y:.5f} {z:.5f}\n" for x, y, z in normals]
+    lines += [
+        f"f {a + 1}//{3 * i + 1} {b + 1}//{3 * i + 2} {c + 1}//{3 * i + 3}\n"
+        for i, (a, b, c) in enumerate(faces)
+    ]
     write_if_changed(dst, "".join(lines))
     return dst
 
 
 def ensure_part_mesh(part: str, meshdir: Path) -> Path:
     """OBJ for `part` inside `meshdir`, converting on first use."""
-    dst = meshdir / f"ldraw_{part}.obj"
+    dst = meshdir / f"ldraw_{part}_n.obj"  # "_n": with normals; older caches had none
     if not dst.exists():
         logger.info("Converting LDraw part %s to %s", part, dst)
         write_obj(part, dst)
