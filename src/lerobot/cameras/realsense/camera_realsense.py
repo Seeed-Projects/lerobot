@@ -750,7 +750,8 @@ class SharedRealSenseManager:
 
         color_frame = frames.get_color_frame()
         if color_frame:
-            color = np.ascontiguousarray(_decode_color_frame_to_rgb(color_frame))
+            # Async consumers must not retain SDK frame-pool buffers.
+            color = np.ascontiguousarray(_decode_color_frame_to_rgb(color_frame)).copy()
 
         depth_frame = frames.get_depth_frame()
         if depth_frame:

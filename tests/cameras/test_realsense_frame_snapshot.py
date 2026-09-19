@@ -79,4 +79,8 @@ class TestBuildFrameSnapshot(unittest.TestCase):
         decode_color_frame.assert_called_once_with(color_frame)
         depth_frame.get_data.assert_called_once_with()
         np.testing.assert_array_equal(snapshot.color, expected_color)
+        self.assertFalse(np.shares_memory(snapshot.color, expected_color))
+        detached_color = snapshot.color.copy()
+        expected_color[:] = 0
+        np.testing.assert_array_equal(snapshot.color, detached_color)
         np.testing.assert_array_equal(snapshot.depth, depth_data)
